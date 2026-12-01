@@ -615,6 +615,88 @@ export async function breakBlockAt(bot, x, y, z) {
 }
 
 
+export async function safeFlyTo(bot, destination, timeoutMs = 8000) {
+    /**
+     * Bounded, cancellable arch-flight helper replacing Mineflayer's uncancellable
+     * bot.creative.flyTo (whose background while-loop keeps pinning gravity=0
+     * forever after a timeout). Flies up above walls, across horizontally, and
+     * down to destination; aborts immediately on timeout, stall, or interrupt.
+     */
+    if (!bot || bot.game?.gameMode !== 'creative' || !bot.creative) return false;
+    const startPos = bot.entity?.position;
+    if (!startPos) return false;
+
+    const dest = new Vec3(destination.x, destination.y, destination.z);
+    const horizDist = Math.hypot(dest.x - startPos.x, dest.z - startPos.z);
+    const cruiseY = horizDist > 1.5 ? Math.max(startPos.y, dest.y) + 2 : dest.y;
+    const waypoints = horizDist > 1.5
+        ? [
+            new Vec3(startPos.x, cruiseY, startPos.z),
+            new Vec3(dest.x, cruiseY, dest.z),
+            dest,
+        ]
+        : [dest];
+
+    try {
+        bot.creative.startFlying();
+    } catch { /* ignore */ }
+
+    const deadline = Date.now() + timeoutMs;
+    const stepSize = 0.45;
+    let lastProgressPos = startPos.clone();
+    let stallTicks = 0;
+
+    for (const wp of waypoints) {
+        while (Date.now() < deadline && !bot.interrupt_code) {
+            const cur = bot.entity?.position;
+            if (!cur) {
+                landIfFlying(bot);
+                return false;
+            }
+            const vec = wp.minus(cur);
+            const mag = Math.hypot(vec.x, vec.y, vec.z);
+            if (mag <= stepSize) {
+                bot.entity.position = wp.clone();
+                break;
+            }
+
+            if (bot.physics) bot.physics.gravity = 0;
+            if (bot.entity.velocity?.set) bot.entity.velocity.set(0, 0, 0);
+            else bot.entity.velocity = new Vec3(0, 0, 0);
+
+            const delta = vec.scaled(stepSize / mag);
+            bot.entity.position = cur.plus(delta);
+
+            await new Promise((resolve) => setTimeout(resolve, 50));
+
+            const after = bot.entity?.position;
+            if (!after) {
+                landIfFlying(bot);
+                return false;
+            }
+            if (after.distanceTo(lastProgressPos) < 0.1) {
+                stallTicks++;
+                if (stallTicks >= 8) {
+                    landIfFlying(bot);
+                    return false;
+                }
+            } else {
+                stallTicks = 0;
+                lastProgressPos = after.clone();
+            }
+        }
+        if (Date.now() >= deadline || bot.interrupt_code) {
+            landIfFlying(bot);
+            return false;
+        }
+    }
+
+    const finalPos = bot.entity?.position;
+    const reached = !!finalPos && finalPos.distanceTo(dest) <= 1.5;
+    if (!reached) landIfFlying(bot);
+    return reached;
+}
+
 export async function ejectIfTooClose(bot) {
     // Run 25: deterministic stand-off ejection. When the bot stands on (or in)
     // the target cell, pathfinder back-off under noDig can fail forever (run 24:
@@ -623,13 +705,8 @@ export async function ejectIfTooClose(bot) {
     try {
         if (bot.game?.gameMode !== 'creative' || !bot.creative) return false;
         const p = bot.entity.position;
-        await Promise.race([
-            (async () => {
-                await bot.creative.startFlying();
-                await bot.creative.flyTo(new Vec3(p.x, p.y + 2, p.z));
-            })(),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('eject timeout')), 8000))
-        ]);
+        const ok = await safeFlyTo(bot, new Vec3(p.x, p.y + 2, p.z), 8000);
+        if (!ok) throw new Error('eject timeout');
         return true;
     } catch (e) {
         console.warn(`[bound] eject failed for ${bot.username || 'bot'} (${e.message}) — placing from the ground`);
@@ -646,14 +723,8 @@ export async function flyNearIfNeeded(bot, x, y, z) {
         const p = bot.entity.position;
         const dist = Math.hypot(p.x - x, p.y - y, p.z - z);
         if (dist < 10 && (y - p.y) < 2) return;
-        await Promise.race([
-            bot.creative.startFlying(),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('startFlying timeout')), 8000))
-        ]);
-        await Promise.race([
-            bot.creative.flyTo(new Vec3(x, y + 2, z)),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('fly timeout')), 8000))
-        ]);
+        const ok = await safeFlyTo(bot, new Vec3(x + 0.5, y + 2, z + 0.5), 8000);
+        if (!ok) log(bot, 'Fly unavailable (timeout/stalled), walking.');
     } catch (e) { log(bot, `Fly unavailable (${e.message}), walking.`); }
 }
 
@@ -683,7 +754,43 @@ export function landIfFlying(bot) {
     } catch (e) { return false; }
 }
 
-export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dontCheat=false) {
+function parseInlineBlockStates(blockType, blockStates) {
+    const str = String(blockType || '').trim();
+    const m = str.match(/^([a-z0-9_:]+)\[([^\]]+)\]$/i);
+    let baseName = str;
+    const merged = blockStates && typeof blockStates === 'object' ? { ...blockStates } : {};
+    if (m) {
+        baseName = m[1].toLowerCase().replace(/^minecraft:/, '');
+        for (const pair of m[2].split(',')) {
+            const [k, v] = pair.split('=').map((s) => s.trim().toLowerCase());
+            if (k && v && merged[k] === undefined) merged[k] = v;
+        }
+    }
+    return { baseName, states: Object.keys(merged).length ? merged : null };
+}
+
+function getFacingYawForBlock(baseName, facing) {
+    if (!facing) return null;
+    const f = String(facing).toLowerCase();
+    // In Minecraft: yaw 0 = -Z (north), PI = +Z (south), PI/2 = -X (west), -PI/2 = +X (east)
+    const towardFacing = { north: 0, south: Math.PI, west: Math.PI / 2, east: -Math.PI / 2 };
+    const oppositeFacing = { north: Math.PI, south: 0, west: -Math.PI / 2, east: Math.PI / 2 };
+    if (baseName.includes('stairs') || (baseName.includes('door') && !baseName.includes('trapdoor'))) {
+        return towardFacing[f] ?? null;
+    }
+    if (
+        baseName.includes('chest') ||
+        baseName.includes('barrel') ||
+        baseName.includes('furnace') ||
+        baseName.includes('smoker') ||
+        baseName.includes('trapdoor')
+    ) {
+        return oppositeFacing[f] ?? null;
+    }
+    return null;
+}
+
+export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dontCheat=false, blockStates=null) {
     /**
      * Place the given block type at the given position. It will build off from any adjacent blocks. Will fail if there is a block in the way or nothing to build off of.
      * @param {MinecraftBot} bot, reference to the minecraft bot.
@@ -693,6 +800,7 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
      * @param {number} z, the z coordinate of the block to place.
      * @param {string} placeOn, the preferred side of the block to place on. Can be 'top', 'bottom', 'north', 'south', 'east', 'west', or 'side'. Defaults to bottom. Will place on first available side if not possible.
      * @param {boolean} dontCheat, overrides cheat mode to place the block normally. Defaults to false.
+     * @param {Object|null} blockStates, optional deterministic placement hints ({ facing, half, type, axis, hanging }).
      * @returns {Promise<boolean>} true if the block was placed, false otherwise.
      * @example
      * let p = world.getPosition(bot);
@@ -700,6 +808,9 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
      * await skills.placeBlock(bot, "torch", p.x + 1, p.y, p.x, 'side');
      **/
     const target_dest = new Vec3(Math.floor(x), Math.floor(y), Math.floor(z));
+    const parsedSpec = parseInlineBlockStates(blockType, blockStates);
+    blockType = parsedSpec.baseName;
+    const states = parsedSpec.states;
 
     if (blockType === 'air') {
         log(bot, `Placing air (removing block) at ${target_dest}.`);
@@ -801,7 +912,19 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         'west': Vec3(-1, 0, 0),
     }
     let dirs = [];
-    if (placeOn === 'side') {
+    if (states?.hanging === 'true' || states?.hanging === true) {
+        dirs.push(dir_map['top']);
+    } else if (states?.hanging === 'false' || states?.hanging === false) {
+        dirs.push(dir_map['bottom']);
+    } else if (states?.axis === 'y') {
+        dirs.push(dir_map['bottom'], dir_map['top']);
+    } else if (states?.axis === 'x') {
+        dirs.push(dir_map['west'], dir_map['east']);
+    } else if (states?.axis === 'z') {
+        dirs.push(dir_map['north'], dir_map['south']);
+    } else if (states?.half === 'top' || states?.type === 'top') {
+        dirs.push(dir_map['top'], dir_map['north'], dir_map['south'], dir_map['east'], dir_map['west']);
+    } else if (placeOn === 'side') {
         dirs.push(dir_map['north'], dir_map['south'], dir_map['east'], dir_map['west']);
     }
     else if (dir_map[placeOn] !== undefined) {
@@ -851,17 +974,29 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
         }
     }
     if (bot.entity.position.distanceTo(targetBlock.position) > 4.5) {
-        // too far
         let pos = targetBlock.position;
-        let movements = new pf.Movements(bot);
-        bot.pathfinder.setMovements(movements);
-        await goToGoal(bot, new pf.goals.GoalNear(pos.x, pos.y, pos.z, 4));
+        if (bot.game?.gameMode === 'creative' && bot.noDigNavigate && (!bot.entity.onGround || (pos.y - bot.entity.position.y) >= 1)) {
+            await safeFlyTo(bot, new Vec3(pos.x + 0.5, pos.y + 2.2, pos.z + 0.5), 6000);
+        }
+        if (bot.entity.position.distanceTo(targetBlock.position) > 4.5) {
+            landIfFlying(bot);
+            let movements = new pf.Movements(bot);
+            bot.pathfinder.setMovements(movements);
+            await goToGoal(bot, new pf.goals.GoalNear(pos.x, pos.y, pos.z, 4));
+        }
     }
 
     // will throw error if an entity is in the way, and sometimes even if the block was placed
     // Run 25: remember the last face error so all-faces-throwing cells (run 24's
     // L2 18,-58,-620 class) name their mechanism instead of failing silently.
     // Run 28: break-based flow (single exit preserves bucket falsy + failure summary).
+    const halfOpt = (states?.half === 'top' || states?.type === 'top')
+        ? 'top'
+        : (states?.half === 'bottom' || states?.type === 'bottom')
+            ? 'bottom'
+            : null;
+    const facingYaw = getFacingYawForBlock(blockType, states?.facing);
+
     let lastFaceErr = '';
     let placedOk = false;
     let bucketed = false;
@@ -874,8 +1009,30 @@ export async function placeBlock(bot, blockType, x, y, z, placeOn='bottom', dont
             }
             else {
                 await opBounded(bot.equip(block_item, 'hand'), 'equip');
-                await opBounded(bot.lookAt(buildOffBlock.position.offset(0.5, 0.5, 0.5)), 'look');
-                await opBounded(bot.placeBlock(buildOffBlock, faceVec), 'place');
+                let statePlaced = false;
+                if ((facingYaw !== null || halfOpt !== null) && typeof bot._placeBlockWithOptions === 'function') {
+                    try {
+                        if (facingYaw !== null) {
+                            await opBounded(bot.look(facingYaw, 0, true), 'look');
+                            // Wait past mcdata.js 50ms packet throttle so the server sees the new yaw before block_place
+                            await new Promise(resolve => setTimeout(resolve, 80));
+                        }
+                        const placeOpts = {
+                            swingArm: 'right',
+                            ...(halfOpt ? { half: halfOpt } : {}),
+                            ...(facingYaw !== null ? { forceLook: 'ignore' } : {}),
+                        };
+                        await opBounded(bot._placeBlockWithOptions(buildOffBlock, faceVec, placeOpts), 'place');
+                        statePlaced = true;
+                    } catch (stateErr) {
+                        // Fall back to standard placement on this face
+                        statePlaced = false;
+                    }
+                }
+                if (!statePlaced) {
+                    await opBounded(bot.lookAt(buildOffBlock.position.offset(0.5, 0.5, 0.5)), 'look');
+                    await opBounded(bot.placeBlock(buildOffBlock, faceVec), 'place');
+                }
                 log(bot, `Placed ${blockType} at ${target_dest}.`);
                 await new Promise(resolve => setTimeout(resolve, 200));
                 placedOk = true;

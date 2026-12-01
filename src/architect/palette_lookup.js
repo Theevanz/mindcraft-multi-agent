@@ -1,0 +1,327 @@
+/**
+ * Image-to-Catalog Palette Retrieval:
+ * Samples dominant foreground color clusters from the reference image in CIELAB
+ * space (ignoring uniform studio/sky outer margins) and retrieves the best-matching
+ * hand-placeable Minecraft blocks from data/block_descriptors.json.
+ */
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createCanvas, loadImage } from 'canvas';
+import { rgbToLab, rgbToHex, labDistance } from './texture_resolver.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '../..');
+const DEFAULT_CATALOG_PATH = path.join(REPO_ROOT, 'data/block_descriptors.json');
+const DEFAULT_CORE_PATH = path.join(REPO_ROOT, 'data/architect_palette_core.txt');
+
+let cachedCatalog = null;
+let cachedCore = null;
+const hexLabCache = new Map();
+
+function getCachedHexLab(hex) {
+    if (hexLabCache.has(hex)) return hexLabCache.get(hex);
+    const clean = String(hex || '#000000').replace('#', '');
+    const r = Number.parseInt(clean.slice(0, 2), 16) || 0;
+    const g = Number.parseInt(clean.slice(2, 4), 16) || 0;
+    const b = Number.parseInt(clean.slice(4, 6), 16) || 0;
+    const lab = rgbToLab(r, g, b);
+    hexLabCache.set(hex, lab);
+    return lab;
+}
+
+export function loadBlockCatalog(catalogPath = DEFAULT_CATALOG_PATH) {
+    if (cachedCatalog && catalogPath === DEFAULT_CATALOG_PATH) return cachedCatalog;
+    const raw = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+    const byId = new Map();
+    for (const b of raw.blocks) byId.set(b.id, b);
+    const out = { ...raw, byId };
+    if (catalogPath === DEFAULT_CATALOG_PATH) cachedCatalog = out;
+    return out;
+}
+
+/**
+ * Filter catalog blocks by structured color_profile attributes, family, shape, or safety.
+ */
+export function queryBlocksByColorProfile(catalog, filter = {}) {
+    const matchesCond = (val, cond) => {
+        if (cond === undefined || cond === null) return true;
+        return Array.isArray(cond) ? cond.includes(val) : val === cond;
+    };
+    return (catalog?.blocks || []).filter((b) => {
+        const cp = b.color_profile || {};
+        if (!matchesCond(cp.hue_group, filter.hue_group)) return false;
+        if (!matchesCond(cp.value, filter.value)) return false;
+        if (!matchesCond(cp.saturation, filter.saturation)) return false;
+        if (!matchesCond(cp.temperature, filter.temperature)) return false;
+        if (!matchesCond(b.family, filter.family)) return false;
+        if (!matchesCond(b.shape, filter.shape)) return false;
+        if (filter.hand_build_safe !== undefined && Boolean(b.hand_build_safe) !== Boolean(filter.hand_build_safe)) {
+            return false;
+        }
+        return true;
+    });
+}
+
+export function loadCorePaletteText(corePath = DEFAULT_CORE_PATH) {
+    if (cachedCore && corePath === DEFAULT_CORE_PATH) return cachedCore;
+    const text = fs.readFileSync(corePath, 'utf8');
+    if (corePath === DEFAULT_CORE_PATH) cachedCore = text;
+    return text;
+}
+
+/**
+ * Flood-fill outer uniform backdrop margins (within Lab distance 14 of edge seed)
+ * so studio grey/white backgrounds do not dominate color clustering.
+ */
+function maskForegroundPixels(data, w, h) {
+    const labs = new Array(w * h);
+    const rgbs = new Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+        const o = i * 4;
+        const r = data[o], g = data[o + 1], b = data[o + 2], a = data[o + 3];
+        rgbs[i] = [r, g, b, a];
+        labs[i] = rgbToLab(r, g, b);
+    }
+
+    // Collect outer margin sample Labs (edges + 6% inset to bypass watermarks/frames)
+    const bgMask = new Uint8Array(w * h);
+    const borderSeeds = [];
+    const yInsets = [0, 1, Math.floor(h * 0.06), h - 1, h - 2, h - 1 - Math.floor(h * 0.06)];
+    const xInsets = [0, 1, Math.floor(w * 0.06), w - 1, w - 2, w - 1 - Math.floor(w * 0.06)];
+    for (const y of yInsets) {
+        if (y >= 0 && y < h) for (let x = 0; x < w; x++) borderSeeds.push(y * w + x);
+    }
+    for (const x of xInsets) {
+        if (x >= 0 && x < w) for (let y = 0; y < h; y++) borderSeeds.push(y * w + x);
+    }
+
+    // Dominant border colors = quantized Lab buckets common along outer strips
+    const borderBuckets = new Map();
+    for (const idx of borderSeeds) {
+        if (rgbs[idx][3] < 128) continue;
+        const l = labs[idx];
+        const key = `${Math.round(l[0] / 8)},${Math.round(l[1] / 8)},${Math.round(l[2] / 8)}`;
+        const entry = borderBuckets.get(key) || { count: 0, lab: l };
+        entry.count++;
+        borderBuckets.set(key, entry);
+    }
+    const sortedBorder = [...borderBuckets.values()].sort((a, b) => b.count - a.count);
+    const bgLabs = sortedBorder.filter((e) => e.count >= borderSeeds.length * 0.08).slice(0, 4).map((e) => e.lab);
+
+    if (bgLabs.length > 0) {
+        const queue = [];
+        const isBgColor = (idx) => {
+            if (rgbs[idx][3] < 128) return true;
+            return bgLabs.some((bl) => labDistance(labs[idx], bl) <= 13);
+        };
+        for (const idx of borderSeeds) {
+            if (!bgMask[idx] && isBgColor(idx)) {
+                bgMask[idx] = 1;
+                queue.push(idx);
+            }
+        }
+        while (queue.length > 0) {
+            const idx = queue.pop();
+            const x = idx % w, y = Math.floor(idx / w);
+            const nbrs = [];
+            if (x > 0) nbrs.push(idx - 1);
+            if (x < w - 1) nbrs.push(idx + 1);
+            if (y > 0) nbrs.push(idx - w);
+            if (y < h - 1) nbrs.push(idx + w);
+            for (const n of nbrs) {
+                if (!bgMask[n] && isBgColor(n)) {
+                    bgMask[n] = 1;
+                    queue.push(n);
+                }
+            }
+        }
+    }
+
+    const fg = [];
+    for (let i = 0; i < w * h; i++) {
+        if (rgbs[i][3] < 128) continue;
+        if (!bgMask[i]) fg.push({ rgb: rgbs[i].slice(0, 3), lab: labs[i] });
+    }
+    // Safety fallback if mask removed >90%
+    if (fg.length < w * h * 0.05) {
+        return rgbs.filter((p) => p[3] >= 128).map((p) => ({ rgb: p.slice(0, 3), lab: rgbToLab(p[0], p[1], p[2]) }));
+    }
+    return fg;
+}
+
+function kMeansLab(samples, k = 10, iters = 12) {
+    if (samples.length === 0) return [];
+    const actualK = Math.min(k, samples.length);
+    // Deterministic uniform-stride seeding across sorted lightness
+    const sorted = [...samples].sort((a, b) => a.lab[0] - b.lab[0] || a.lab[1] - b.lab[1]);
+    let centroids = [];
+    for (let i = 0; i < actualK; i++) {
+        const idx = Math.floor(((i + 0.5) * sorted.length) / actualK);
+        centroids.push([...sorted[idx].lab]);
+    }
+    const assign = new Int32Array(samples.length);
+    for (let iter = 0; iter < iters; iter++) {
+        const sums = Array.from({ length: actualK }, () => [0, 0, 0, 0, 0, 0, 0]);
+        for (let i = 0; i < samples.length; i++) {
+            let best = 0, bestD = Infinity;
+            for (let c = 0; c < actualK; c++) {
+                const d = labDistance(samples[i].lab, centroids[c]);
+                if (d < bestD) { bestD = d; best = c; }
+            }
+            assign[i] = best;
+            const s = sums[best];
+            s[0] += samples[i].lab[0];
+            s[1] += samples[i].lab[1];
+            s[2] += samples[i].lab[2];
+            s[3] += samples[i].rgb[0];
+            s[4] += samples[i].rgb[1];
+            s[5] += samples[i].rgb[2];
+            s[6]++;
+        }
+        for (let c = 0; c < actualK; c++) {
+            const s = sums[c];
+            if (s[6] > 0) {
+                centroids[c] = [s[0] / s[6], s[1] / s[6], s[2] / s[6]];
+            }
+        }
+    }
+
+    const clusters = Array.from({ length: actualK }, () => ({
+        count: 0, labSum: [0, 0, 0], rgbSum: [0, 0, 0],
+    }));
+    for (let i = 0; i < samples.length; i++) {
+        const cl = clusters[assign[i]];
+        cl.count++;
+        cl.labSum[0] += samples[i].lab[0];
+        cl.labSum[1] += samples[i].lab[1];
+        cl.labSum[2] += samples[i].lab[2];
+        cl.rgbSum[0] += samples[i].rgb[0];
+        cl.rgbSum[1] += samples[i].rgb[1];
+        cl.rgbSum[2] += samples[i].rgb[2];
+    }
+
+    return clusters
+        .filter((c) => c.count > 0)
+        .map((c) => {
+            const rgb = [
+                Math.round(c.rgbSum[0] / c.count),
+                Math.round(c.rgbSum[1] / c.count),
+                Math.round(c.rgbSum[2] / c.count),
+            ];
+            return {
+                fraction: Number((c.count / samples.length).toFixed(3)),
+                rgb,
+                hex: rgbToHex(rgb[0], rgb[1], rgb[2]),
+                lab: [
+                    Number((c.labSum[0] / c.count).toFixed(2)),
+                    Number((c.labSum[1] / c.count).toFixed(2)),
+                    Number((c.labSum[2] / c.count).toFixed(2)),
+                ],
+            };
+        })
+        .sort((a, b) => b.fraction - a.fraction);
+}
+
+/**
+ * Sample dominant color regions from an image and retrieve top matching Minecraft
+ * block descriptors from the catalog.
+ */
+export async function extractImagePaletteMatches(imagePathOrBuffer, catalog = loadBlockCatalog(), { maxMatches = 50 } = {}) {
+    const img = await loadImage(imagePathOrBuffer);
+    const maxSide = 96;
+    const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+    const w = Math.max(16, Math.round(img.width * scale));
+    const h = Math.max(16, Math.round(img.height * scale));
+    const canvas = createCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+
+    const fgPixels = maskForegroundPixels(data, w, h);
+    const clusters = kMeansLab(fgPixels, 10, 12);
+
+    // Filter to clean architectural blocks (exclude survival/nether curiosities for cleaner picks)
+    const NON_ARCH_IDS = new Set([
+        'reinforced_deepslate', 'campfire', 'soul_campfire', 'muddy_mangrove_roots',
+        'mangrove_roots', 'soul_soil', 'soul_sand', 'netherrack', 'mycelium', 'podzol',
+        'crimson_nylium', 'warped_nylium', 'sponge', 'wet_sponge', 'obsidian', 'crying_obsidian',
+        'ancient_debris', 'gilded_blackstone', 'magma_block', 'bone_block', 'coal_block',
+    ]);
+    const archCandidates = catalog.blocks.filter((b) =>
+        b.hand_build_safe &&
+        !NON_ARCH_IDS.has(b.id) &&
+        !b.id.includes('glazed') &&
+        !b.id.includes('shulker') &&
+        b.family !== 'concrete_powder'
+    );
+
+    const matchedMap = new Map();
+    const clusterResults = [];
+
+    for (const cluster of clusters) {
+        const scored = archCandidates.map((b) => {
+            const baseD = labDistance(cluster.lab, b.lab);
+            let d = baseD;
+            const lv = b.color_profile?.lighting_variants;
+            if (lv) {
+                const sunlitD = labDistance(cluster.lab, getCachedHexLab(lv.sunlit_hex));
+                const sideNsD = labDistance(cluster.lab, getCachedHexLab(lv.side_ns_hex));
+                d = Math.min(baseD, sunlitD + 3.5, sideNsD + 3.5);
+            }
+            // Slightly prefer natural stone/wood/terracotta/foliage over bright wool/concrete when close
+            if (b.family === 'wool') d += 4.5;
+            if (b.family === 'concrete') d += 2.5;
+            if (b.shape === 'full_block' || b.shape === 'stairs' || b.shape === 'foliage') d -= 1.0;
+            return { block: b, score: Number(d.toFixed(2)) };
+        }).sort((a, b) => a.score - b.score);
+
+        // Pick diverse shapes/families per cluster
+        const topForCluster = [];
+        const usedFamilies = new Map();
+        for (const item of scored) {
+            if (topForCluster.length >= 6) break;
+            const famCount = usedFamilies.get(item.block.family) || 0;
+            if (famCount >= 2 && topForCluster.length < 4) continue;
+            usedFamilies.set(item.block.family, famCount + 1);
+            topForCluster.push(item);
+
+            if (!matchedMap.has(item.block.id) || matchedMap.get(item.block.id).score > item.score) {
+                matchedMap.set(item.block.id, {
+                    ...item.block,
+                    score: item.score,
+                    matchedHex: cluster.hex,
+                    clusterFraction: cluster.fraction,
+                });
+            }
+        }
+        clusterResults.push({
+            ...cluster,
+            topBlocks: topForCluster.map((t) => `${t.block.id}(${t.score})`),
+        });
+    }
+
+    // Ensure key architectural staples are always available in the shortlist if relevant
+    const matches = [...matchedMap.values()]
+        .sort((a, b) => a.score - b.score)
+        .slice(0, maxMatches);
+
+    const lines = [
+        '### IMAGE-MATCHED BLOCK CANDIDATES (sorted by perceptual color match to foreground image regions)',
+        'Dominant foreground color clusters: ' + clusterResults.slice(0, 8).map((c) => `${c.hex} (${Math.round(c.fraction * 100)}%)`).join(', '),
+        '',
+        'id | hex | color_profile | shape | roughness | visual_description',
+        ...matches.map((m) => {
+            const cp = m.color_profile
+                ? `${m.color_profile.label} (${m.color_profile.value} ${m.color_profile.temperature}; ns:${m.color_profile.lighting_variants.side_ns_hex})`
+                : '-';
+            return `${m.id} | ${m.hex} | ${cp} | ${m.shape} | ${m.roughness} | ${m.description}`;
+        }),
+    ];
+
+    return {
+        clusters: clusterResults,
+        matches,
+        promptText: lines.join('\n'),
+    };
+}

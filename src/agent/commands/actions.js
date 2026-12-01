@@ -1,8 +1,10 @@
+import fs from 'fs';
 import * as skills from '../library/skills.js';
 import * as housevision from '../library/housevision.js';
 import * as world from '../library/world.js';
 import settings from '../settings.js';
 import convoManager from '../conversation.js';
+import { requestArchitectRun, requestSpawnBuilders } from '../mindserver_proxy.js';
 import { logRunEvent } from '../tasks/experiment_log.js';
 import { Vec3 } from 'vec3';
 
@@ -10,6 +12,64 @@ import { Vec3 } from 'vec3';
 export function hasBlueprintBuild(agent) {
     return !!agent.task && agent.task.task_type === 'construction' && !!agent.task.blueprint &&
         !(agent.task.blocked_actions || []).includes('!checkBlueprintLevel');
+}
+
+const GROUND_PASSABLE = new Set([
+    'air', 'cave_air', 'void_air', 'water', 'lava',
+    'short_grass', 'tall_grass', 'grass', 'fern', 'large_fern',
+    'dead_bush', 'dandelion', 'poppy', 'snow', 'vine',
+]);
+const NATURAL_GROUND = new Set([
+    'grass_block', 'dirt', 'coarse_dirt', 'podzol', 'mycelium',
+    'sand', 'red_sand', 'gravel', 'stone', 'deepslate',
+    'snow_block', 'terracotta', 'mud', 'clay', 'bedrock',
+]);
+
+/**
+ * Find the walkable ground Y level near (x, z) starting from startY so
+ * generated blueprints never float in mid-air or stack atop an old roof.
+ */
+export function findGroundY(bot, x, z, startY) {
+    const baseX = Math.floor(x);
+    const baseZ = Math.floor(z);
+    const probeColumn = (cx, cz) => {
+        let y = Math.min(319, Math.floor(startY) + 1);
+        const initial = bot.blockAt(new Vec3(cx, y, cz));
+        if (initial && !GROUND_PASSABLE.has(initial.name)) {
+            for (let up = 1; up <= 16 && y + up <= 319; up++) {
+                const above = bot.blockAt(new Vec3(cx, y + up, cz));
+                if (!above || GROUND_PASSABLE.has(above.name)) {
+                    y = y + up;
+                    break;
+                }
+            }
+        }
+        for (let yy = y; yy >= -64; yy--) {
+            const blk = bot.blockAt(new Vec3(cx, yy, cz));
+            if (blk && !GROUND_PASSABLE.has(blk.name)) {
+                return { y: yy + 1, natural: NATURAL_GROUND.has(blk.name) };
+            }
+        }
+        return null;
+    };
+
+    const primary = probeColumn(baseX, baseZ);
+    if (primary?.natural) return primary.y;
+
+    const offsets = [
+        [baseX + 6, baseZ], [baseX, baseZ + 6], [baseX + 6, baseZ + 6],
+        [baseX - 6, baseZ], [baseX, baseZ - 6], [baseX + 12, baseZ], [baseX, baseZ + 12],
+    ];
+    const nearbyHits = [];
+    for (const [nx, nz] of offsets) {
+        const hit = probeColumn(nx, nz);
+        if (hit) nearbyHits.push(hit);
+    }
+    const naturalHits = nearbyHits.filter((h) => h.natural);
+    if (naturalHits.length > 0) return Math.min(...naturalHits.map((h) => h.y));
+    if (primary) return primary.y;
+    if (nearbyHits.length > 0) return Math.min(...nearbyHits.map((h) => h.y));
+    return Math.floor(startY);
 }
 
 async function blueprintRedirect(agent, label) {
@@ -30,22 +90,17 @@ export async function flyNearIfNeeded(agent, x, y, z) {
     if (bot.game?.gameMode !== 'creative' || !bot.creative) return;
     const p = bot.entity.position;
     const dist = Math.sqrt((p.x - x) ** 2 + (p.y - y) ** 2 + (p.z - z) ** 2);
-    // A target 2+ above is unclimbable on foot without pillaring (noDig
-    // forbids), even when 3D-close (run 34: gemma2 stranded 4+ min in the
-    // gap<4 dead zone). Fly the vertical gap; walk only level-or-1-up.
-    if (dist < 10 && (y - p.y) < 2) return;
-    try {
-        // Run 24: startFlying was the last unraced await in the build path
-        // (run-23 freeze suspect) — race it like flyTo; timeout walks.
-        await Promise.race([
-            bot.creative.startFlying(),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('startFlying timeout')), 8000))
-        ]);
-        await Promise.race([
-            bot.creative.flyTo(new Vec3(x, y + 2, z)),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('fly timeout')), 8000))
-        ]);
-    } catch (e) { console.warn(`[bound] fly failed (${e.message}) — walking`); }
+    const baseY = agent.task?.blueprint?.data?.levels?.[0]?.coordinates?.[1] ?? y;
+    const elevated = y >= baseY + 3;
+    // On elevated hollow roof/eave layers (y >= baseY + 3), foot-pathing across
+    // 1-block-wide walls fails when >4.2 blocks away, so fly directly above.
+    if (elevated) {
+        if (dist <= 4.2 && (y - p.y) < 2) return;
+    } else if (dist < 10 && (y - p.y) < 2) {
+        return;
+    }
+    const ok = await skills.safeFlyTo(bot, new Vec3(x + 0.5, y + 2, z + 0.5), 8000);
+    if (!ok) console.warn(`[bound] safeFlyTo timed out/stalled for ${bot.username || 'bot'} — walking`);
 }
 
 export async function parkAwayFromSite(agent) {
@@ -71,15 +126,9 @@ export async function parkAwayFromSite(agent) {
         agent.blueprint_parked = true;
         const spot = new Vec3(minX - 4, y, minZ);
         if (bot.game?.gameMode === 'creative' && bot.creative) {
-            // Run 24: race startFlying too (run-23 freeze suspect).
-            await Promise.race([
-                bot.creative.startFlying(),
-                new Promise((_, rej) => setTimeout(() => rej(new Error('startFlying timeout')), 8000))
-            ]);
-            await Promise.race([
-                bot.creative.flyTo(spot),
-                new Promise((_, rej) => setTimeout(() => rej(new Error('park timeout')), 15000))
-            ]);
+            const ok = await skills.safeFlyTo(bot, spot, 12000);
+            skills.landIfFlying(bot);
+            if (!ok) await skills.goToPosition(bot, spot.x, spot.y, spot.z);
         } else {
             await skills.goToPosition(bot, spot.x, spot.y, spot.z);
         }
@@ -205,13 +254,9 @@ export async function vacateCell(agent, c) {
         } catch (e) { /* fall through to fly-to-spot */ }
         try {
             if (bot.game?.gameMode === 'creative' && bot.creative) {
-                await bot.creative.startFlying();
-                await Promise.race([
-                    bot.creative.flyTo(new Vec3(spot.x, spot.y + 1, spot.z)),
-                    new Promise((_, rej) => setTimeout(() => rej(new Error('vacate fly timeout')), 8000))
-                ]);
+                const ok = await skills.safeFlyTo(bot, new Vec3(spot.x + 0.5, spot.y + 1, spot.z + 0.5), 8000);
                 skills.landIfFlying(bot);
-                return true;
+                return ok;
             }
         } catch (e) { return false; }
         return false;
@@ -223,14 +268,93 @@ export async function vacateCell(agent, c) {
         const dx = (p.x - (c[0] + 0.5)) || 1;
         const dz = (p.z - (c[2] + 0.5)) || 1;
         const len = Math.hypot(dx, dz);
-        await bot.creative.startFlying();
-        await Promise.race([
-            bot.creative.flyTo(new Vec3(p.x + (dx / len) * 4, p.y + 1, p.z + (dz / len) * 4)),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('vacate fly timeout')), 8000))
-        ]);
+        const ok = await skills.safeFlyTo(bot, new Vec3(p.x + (dx / len) * 4, p.y + 1, p.z + (dz / len) * 4), 8000);
         skills.landIfFlying(bot);
-        return true;
+        return ok;
     } catch (e) { return false; }
+}
+
+const EMPTY_SUPPORT_BLOCKS = new Set([
+    'air', 'cave_air', 'void_air', 'water', 'lava',
+    'short_grass', 'tall_grass', 'grass', 'snow', 'fern', 'dead_bush',
+]);
+
+function isWorldBlockSolid(bot, x, y, z) {
+    try {
+        const b = bot.blockAt(new Vec3(x, y, z));
+        return !!b && !EMPTY_SUPPORT_BLOCKS.has(b.name);
+    } catch {
+        return false;
+    }
+}
+
+export function isDeferredHangingCell(bot, m) {
+    const h = m?.expectedStates?.hanging;
+    if (h !== 'true' && h !== true) return false;
+    const [x, y, z] = m.coordinates;
+    return !isWorldBlockSolid(bot, x, y + 1, z);
+}
+
+/**
+ * Order level placements by physical support so solid backing blocks are built
+ * before cantilevered overhangs, and defer hanging blocks (e.g. lanterns) whose
+ * upper support (y+1) does not exist yet.
+ */
+export function sortPlacementsBySupport(bot, placements) {
+    const deferredHanging = [];
+    const actionable = [];
+    for (const m of placements) {
+        if (isDeferredHangingCell(bot, m)) deferredHanging.push(m);
+        else actionable.push(m);
+    }
+
+    const keyOf = (m) => m.coordinates.join(',');
+    const byKey = new Map(actionable.map((m) => [keyOf(m), m]));
+    const orderedKeys = new Set();
+    const wave0 = [];
+    const wave0Side = [];
+
+    for (const m of actionable) {
+        const [x, y, z] = m.coordinates;
+        if (isWorldBlockSolid(bot, x, y - 1, z)) {
+            wave0.push(m);
+            orderedKeys.add(keyOf(m));
+        } else if (
+            isWorldBlockSolid(bot, x + 1, y, z) ||
+            isWorldBlockSolid(bot, x - 1, y, z) ||
+            isWorldBlockSolid(bot, x, y, z + 1) ||
+            isWorldBlockSolid(bot, x, y, z - 1) ||
+            isWorldBlockSolid(bot, x, y + 1, z)
+        ) {
+            wave0Side.push(m);
+            orderedKeys.add(keyOf(m));
+        }
+    }
+
+    const ordered = [...wave0, ...wave0Side];
+    let frontier = [...ordered];
+    while (frontier.length > 0) {
+        const nextFrontier = [];
+        for (const cur of frontier) {
+            const [x, y, z] = cur.coordinates;
+            for (const [nx, nz] of [[x + 1, z], [x - 1, z], [x, z + 1], [x, z - 1]]) {
+                const nk = `${nx},${y},${nz}`;
+                if (!orderedKeys.has(nk) && byKey.has(nk)) {
+                    orderedKeys.add(nk);
+                    const nm = byKey.get(nk);
+                    ordered.push(nm);
+                    nextFrontier.push(nm);
+                }
+            }
+        }
+        frontier = nextFrontier;
+    }
+
+    for (const m of actionable) {
+        if (!orderedKeys.has(keyOf(m))) ordered.push(m);
+    }
+
+    return { ordered, deferredHanging };
 }
 
 async function buildLevelFixes(agent, levelNum, mismatches) {
@@ -264,7 +388,19 @@ async function buildLevelFixes(agent, levelNum, mismatches) {
     const plcs = biasSplitHalves(agent, levelNum, mismatches.filter(m => m.expected !== 'air'));
     const helping = (rems.own.length + plcs.own.length) === 0 && (rems.other.length + plcs.other.length) > 0;
     const removals = helping ? rems.other : rems.own;
-    const placements = helping ? plcs.other : plcs.own;
+    const placementsRaw = helping ? plcs.other : plcs.own;
+    const { ordered: placements, deferredHanging } = sortPlacementsBySupport(agent.bot, placementsRaw);
+    if (removals.length === 0 && placements.length === 0 && deferredHanging.length > 0) {
+        agent.bot.noDigNavigate = false;
+        return {
+            message: `Level ${levelNum}: ${deferredHanging.length} hanging block(s) deferred until level ${levelNum + 1} support is built.`,
+            placed: 0,
+            remaining: mismatches.length,
+            occupied: 0,
+            vacated: 0,
+            deferredHanging: deferredHanging.length,
+        };
+    }
     for (const m of removals) {
         const c = m.coordinates;
         if ((m.actual || '').includes('door')) { skippedDoors++; continue; } // breaking a door half cascades; leave it
@@ -309,7 +445,7 @@ async function buildLevelFixes(agent, levelNum, mismatches) {
         const mark = agent.bot.output.length;
         const side = m.expected.includes('torch') ? 'side' : 'bottom';
         try {
-            if (await skills.placeBlock(agent.bot, m.expected, c[0], c[1], c[2], side, true)) placed++;
+            if (await skills.placeBlock(agent.bot, m.expected, c[0], c[1], c[2], side, true, m.expectedStates)) placed++;
             else {
                 failed++;
                 const pReason = lastBotOutputLine(agent.bot, mark);
@@ -328,15 +464,16 @@ async function buildLevelFixes(agent, levelNum, mismatches) {
     }
     const failNote = failures.length ? ` Failures: ${failures.slice(0, 3).join(' | ')}` : '';
     const doorNote = skippedDoors ? ` (${skippedDoors} door halves deferred)` : '';
+    const hangNote = deferredHanging.length ? ` (${deferredHanging.length} hanging block(s) deferred for level ${levelNum + 1})` : '';
     const occNote = occupied ? ` (${occupied} skipped: ${occupiedWho} in the way)` : '';
     let out;
     if (remaining === 0)
-        out = { message: `Level ${levelNum} complete. Move to level ${levelNum + 1} with !checkBlueprintLevel(${levelNum + 1}).${doorNote}`, placed, remaining, occupied, vacated };
+        out = { message: `Level ${levelNum} complete. Move to level ${levelNum + 1} with !checkBlueprintLevel(${levelNum + 1}).${doorNote}`, placed, remaining, occupied, vacated, deferredHanging: deferredHanging.length };
     else if (placed === 0)
-        out = { message: `Level ${levelNum}: could not place anything, ${remaining} still need fixes.${failNote}${doorNote}${occNote}`, placed, remaining, occupied, vacated };
+        out = { message: `Level ${levelNum}: could not place anything, ${remaining} still need fixes.${failNote}${doorNote}${hangNote}${occNote}`, placed, remaining, occupied, vacated, deferredHanging: deferredHanging.length };
     else
-        out = { message: `Level ${levelNum}: placed ${placed} blocks (${failed} failed), ${remaining} still need fixes. Call !newAction("Build the next blueprint level") to continue.${failNote}${doorNote}${occNote}`, placed, remaining, occupied, vacated };
-    logRunEvent(agent, 'build_pass', { level: levelNum, placed, failed, remaining, skippedDoors, occupied, failures: failures.slice(0, 3), pos: botPos(agent), side, helping, vacated });
+        out = { message: `Level ${levelNum}: placed ${placed} blocks (${failed} failed), ${remaining} still need fixes. Call !newAction("Build the next blueprint level") to continue.${failNote}${doorNote}${hangNote}${occNote}`, placed, remaining, occupied, vacated, deferredHanging: deferredHanging.length };
+    logRunEvent(agent, 'build_pass', { level: levelNum, placed, failed, remaining, skippedDoors, deferredHanging: deferredHanging.length, occupied, failures: failures.slice(0, 3), pos: botPos(agent), side, helping, vacated });
     agent.bot.noDigNavigate = false;
     return out;
 }
@@ -411,6 +548,10 @@ async function buildNextBlueprintLevel(agent) {
             continue;
         if ((agent.blueprint_stuck[n] || 0) >= 3)
             continue; // zero progress 3+ times: skip for now so one bad block can't wedge the build
+        // If every remaining mismatch on level n is a hanging block waiting on level n+1 support,
+        // move upward first so support is built, then return to level n once y+1 is solid.
+        if (results[n].mismatches.every((m) => isDeferredHangingCell(agent.bot, m)))
+            continue;
         const r = await buildLevelFixes(agent, n, results[n].mismatches);
         // Run 37: re-log failsafe (time-barren, not displacement — the wedge
         // shape is the all-skipped loop, which runs no passes at all).
@@ -420,6 +561,7 @@ async function buildNextBlueprintLevel(agent) {
         agent.blueprint_vacate_rounds = agent.blueprint_vacate_rounds || {};
         if (r.placed > 0) { agent.blueprint_stuck[n] = 0; agent.blueprint_vacate_rounds[n] = 0; agent.blueprint_parked = false; }
         else if ((r.vacated || 0) > 0 && (agent.blueprint_vacate_rounds[n] || 0) < 2) { agent.blueprint_vacate_rounds[n] = (agent.blueprint_vacate_rounds[n] || 0) + 1; agent.blueprint_stuck[n] = 0; }
+        else if ((r.deferredHanging || 0) > 0 && r.remaining === r.deferredHanging) { /* deferred for upper level; do not mark stuck */ }
         else agent.blueprint_stuck[n] = (agent.blueprint_stuck[n] || 0) + 1;
         return r.message;
     }
@@ -1053,5 +1195,64 @@ export const actionsList = [
         perform: runAsAction(async (agent, levelNum) => {
             await skills.buildHouseLevel(agent.bot, levelNum);
         })
+    },
+    {
+        name: '!generateBlueprint',
+        description: 'Spawn the headless Muse Architect to analyze an image, reimagine the full 3D building, critique offline renders, save receipts, and load the blueprint onto all online builder bots.',
+        params: {
+            'image_path': { type: 'string', description: 'Repo-relative image path (e.g. "experiments/hut.png") or http(s) URL.' },
+            'rounds': { type: 'int', description: 'Synthesis + visual self-critique rounds (1-3, default 2).', domain: [1, 4] }
+        },
+        perform: async function (agent, image_path, rounds) {
+            const p = agent.bot.entity.position;
+            const ox = Math.floor(p.x) + 3;
+            const oz = Math.floor(p.z) + 3;
+            const oy = findGroundY(agent.bot, ox, oz, p.y);
+            const origin = [ox, oy, oz];
+            agent.openChat(`Starting headless Architect on ${image_path} (${rounds} rounds) at [${origin.join(', ')}]...`);
+            try {
+                const res = await requestArchitectRun({ imagePath: image_path, rounds, origin });
+                return `${res.summary} Receipts: ${res.runDir}. Builders will now start building via !newAction("Build the next blueprint level").`;
+            } catch (err) {
+                return `Architect failed: ${err.message}`;
+            }
+        }
+    },
+    {
+        name: '!loadBlueprint',
+        description: 'Load a saved blueprint_task.json file onto this bot so it can collaborate on the construction build.',
+        params: {
+            'task_path': { type: 'string', description: 'Repo-relative path to blueprint_task.json.' }
+        },
+        perform: async function (agent, task_path) {
+            if (!fs.existsSync(task_path)) {
+                return `Blueprint file not found: ${task_path}`;
+            }
+            const parsed = JSON.parse(fs.readFileSync(task_path, 'utf8'));
+            const taskId = Object.keys(parsed)[0];
+            const taskData = parsed[taskId];
+            if (!taskData || !taskData.blueprint) {
+                return `Invalid construction task file: ${task_path}`;
+            }
+            return await agent.loadDynamicConstructionTask(taskData, taskId, task_path);
+        }
+    },
+    {
+        name: '!spawnBuilders',
+        description: 'Ask MindServer to dynamically spawn additional builder bot(s) pre-loaded with a saved blueprint_task.json.',
+        params: {
+            'task_path': { type: 'string', description: 'Repo-relative path to blueprint_task.json.' },
+            'profiles_csv': { type: 'string', description: 'Comma-separated profile paths, e.g. "./profiles/muse2.json" or "./profiles/andy1.json,./profiles/andy2.json".' }
+        },
+        perform: async function (agent, task_path, profiles_csv) {
+            const profiles = String(profiles_csv || '').split(',').map((s) => s.trim()).filter(Boolean);
+            if (profiles.length === 0) return 'Provide at least one profile path.';
+            try {
+                const res = await requestSpawnBuilders({ taskPath: task_path, profiles });
+                return `Spawned: ${res.spawned.join(', ') || 'none'}. Skipped: ${res.skipped.join(', ') || 'none'}.`;
+            } catch (err) {
+                return `Failed to spawn builders: ${err.message}`;
+            }
+        }
     },
 ];

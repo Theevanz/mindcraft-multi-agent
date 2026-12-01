@@ -70,6 +70,20 @@ export function checkBlueprint(agent) {
     }
 }
 
+export function parseBlockSpec(raw) {
+    const str = String(raw || 'air').trim();
+    const m = str.match(/^([a-z0-9_:]+)(?:\[([^\]]+)\])?$/i);
+    if (!m) return { name: str.toLowerCase(), states: null };
+    const name = m[1].toLowerCase().replace(/^minecraft:/, '');
+    if (!m[2]) return { name, states: null };
+    const states = {};
+    for (const pair of m[2].split(',')) {
+        const [k, v] = pair.split('=').map((s) => s.trim().toLowerCase());
+        if (k && v) states[k] = v;
+    }
+    return { name, states: Object.keys(states).length ? states : null };
+}
+
 export class Blueprint {
     constructor(blueprint) {
         this.data = blueprint;
@@ -166,7 +180,9 @@ export class Blueprint {
         for (let zOffset = 0; zOffset < placement.length; zOffset++) {
             const row = placement[zOffset];
             for (let xOffset = 0; xOffset < row.length; xOffset++) {
-                const blockName = row[xOffset];
+                const rawExpected = row[xOffset];
+                const expectedSpec = parseBlockSpec(rawExpected);
+                const blockName = expectedSpec.name;
     
                 const x = startCoords[0] + xOffset;
                 const y = startCoords[1];
@@ -187,6 +203,8 @@ export class Blueprint {
                             level: levelData.level,
                             coordinates: [x, y, z],
                             expected: blockName,
+                            expectedRaw: rawExpected,
+                            expectedStates: expectedSpec.states,
                             actual: actualBlockName
                         });
                     } else {

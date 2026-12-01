@@ -14,7 +14,7 @@ const settings = {
         // "./andy.json",
         // "./profiles/qwenlocal.json",
         "./profiles/muse1.json",
-        // "./profiles/muse2.json",
+        "./profiles/muse2.json",
         // "./profiles/mimolocal.json",
         // "./profiles/gemmalocal.json",
         // "./profiles/deepseeklocal.json", //Uses llamaCCP, too slow.

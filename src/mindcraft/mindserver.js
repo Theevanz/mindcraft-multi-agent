@@ -4,7 +4,8 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import * as mindcraft from './mindcraft.js';
-import { readFileSync } from 'fs';
+import { readFileSync, existsSync, appendFileSync } from 'fs';
+import { spawn } from 'child_process';
 import { settings } from 'cluster';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -17,6 +18,8 @@ let io;
 let server;
 const agent_connections = {};
 const agent_listeners = [];
+let activeArchitectJob = null;
+let activeRunLogPath = null;
 
 const settings_spec = JSON.parse(readFileSync(path.join(__dirname, 'public/settings_spec.json'), 'utf8'));
 
@@ -270,10 +273,198 @@ export function createMindServer(host_public = false, port = 8080) {
 
         socket.on('bot-output', (agentName, message) => {
             io.emit('bot-output', agentName, message);
+            if (activeRunLogPath) {
+                try {
+                    const line = `[${new Date().toISOString()}] [${agentName}] ${String(message).replace(/\r?\n/g, ' ')}\n`;
+                    appendFileSync(activeRunLogPath, line);
+                } catch { /* ignore */ }
+            }
         });
 
         socket.on('listen-to-agents', () => {
             addListener(socket);
+        });
+
+        socket.on('run-architect', (req = {}, callback) => {
+            const cb = typeof callback === 'function' ? callback : () => {};
+            if (activeArchitectJob) {
+                cb({ success: false, error: 'An Architect job is already running. Please wait for it to finish.' });
+                return;
+            }
+            if (!req.imagePath) {
+                cb({ success: false, error: 'imagePath is required.' });
+                return;
+            }
+            const repoRoot = path.resolve(__dirname, '../..');
+            const cliPath = path.resolve(__dirname, '../architect/cli.js');
+            const profile = req.profile || './profiles/muse1.json';
+            const rounds = Math.max(1, Math.min(3, Math.floor(Number(req.rounds) || 2)));
+            const origin = Array.isArray(req.origin) && req.origin.length === 3
+                ? req.origin.map((v) => Math.floor(Number(v) || 0)).join(',')
+                : '0,-60,0';
+            const onlineAgents = Object.entries(agent_connections).filter(([, c]) => c.in_game && c.socket);
+            const agentCount = Math.max(1, onlineAgents.length);
+
+            const args = [
+                cliPath,
+                '--image', String(req.imagePath),
+                '--profile', String(profile),
+                '--rounds', String(rounds),
+                '--origin', origin,
+                '--agents', String(agentCount),
+                '--json-events',
+            ];
+            const explicitRun = req.run ?? (process.env.MINDCRAFT_RUN_NUMBER ? Number(process.env.MINDCRAFT_RUN_NUMBER) : null);
+            if (req.name) args.push('--name', String(req.name));
+            if (Number.isFinite(explicitRun) && explicitRun > 0) args.push('--run', String(explicitRun));
+
+            console.log(`[MindServer] Spawning headless Architect: ${process.execPath} ${args.join(' ')}`);
+            const child = spawn(process.execPath, args, { cwd: repoRoot });
+            activeArchitectJob = child;
+
+            let stdoutBuf = '';
+            let stderrBuf = '';
+            let doneEvent = null;
+
+            child.stdout.on('data', (chunk) => {
+                stdoutBuf += chunk.toString();
+                const lines = stdoutBuf.split('\n');
+                stdoutBuf = lines.pop();
+                for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (!trimmed) continue;
+                    if (trimmed.startsWith('EVENT_JSON:')) {
+                        try {
+                            const evt = JSON.parse(trimmed.slice('EVENT_JSON:'.length));
+                            if (evt.stage === 'done') doneEvent = evt;
+                            socket.emit('architect-progress', evt);
+                        } catch { /* ignore malformed event */ }
+                    } else {
+                        console.log('[Architect]', trimmed);
+                    }
+                }
+            });
+
+            child.stderr.on('data', (chunk) => {
+                stderrBuf += chunk.toString();
+                console.error('[Architect stderr]', chunk.toString().trim());
+            });
+
+            child.on('error', (err) => {
+                if (activeArchitectJob === child) activeArchitectJob = null;
+                cb({ success: false, error: err.message });
+            });
+
+            child.on('close', (code) => {
+                if (activeArchitectJob === child) activeArchitectJob = null;
+                if (code !== 0 || !doneEvent) {
+                    const errText = stderrBuf.trim().slice(-400) || `Architect exited with code ${code}`;
+                    cb({ success: false, error: errText });
+                    return;
+                }
+                try {
+                    const absTaskPath = path.isAbsolute(doneEvent.taskPath)
+                        ? doneEvent.taskPath
+                        : path.resolve(repoRoot, doneEvent.taskPath);
+                    const taskFile = JSON.parse(readFileSync(absTaskPath, 'utf8'));
+                    const taskData = taskFile[doneEvent.taskId] || Object.values(taskFile)[0];
+                    const payload = {
+                        taskPath: doneEvent.taskPath,
+                        taskId: doneEvent.taskId,
+                        taskData,
+                        summary: doneEvent.summary,
+                        requestedBy: curAgentName,
+                    };
+                    if (doneEvent.consoleLogPath) {
+                        activeRunLogPath = path.isAbsolute(doneEvent.consoleLogPath)
+                            ? doneEvent.consoleLogPath
+                            : path.resolve(repoRoot, doneEvent.consoleLogPath);
+                        try {
+                            appendFileSync(
+                                activeRunLogPath,
+                                `\n=== LIVE MINDCRAFT BUILD STREAM (Run ${doneEvent.runNumber || ''}) ===\n`
+                            );
+                        } catch { /* ignore */ }
+                    }
+                    for (const [agentName, conn] of Object.entries(agent_connections)) {
+                        if (conn.settings) {
+                            conn.settings.task = { ...taskData, task_id: doneEvent.taskId };
+                            conn.settings.blocked_actions = [];
+                        }
+                        if (conn.in_game && conn.socket) {
+                            console.log(`[MindServer] Broadcasting load-blueprint "${doneEvent.taskId}" to ${agentName}`);
+                            conn.socket.emit('load-blueprint', payload);
+                        }
+                    }
+                    cb({ success: true, ...doneEvent });
+                } catch (err) {
+                    cb({ success: false, error: `Failed to broadcast blueprint: ${err.message}` });
+                }
+            });
+        });
+
+        socket.on('persist-agent-task', (req = {}) => {
+            if (curAgentName && agent_connections[curAgentName]?.settings && req.taskData) {
+                agent_connections[curAgentName].settings.task = {
+                    ...req.taskData,
+                    task_id: req.taskId || req.taskData.task_id,
+                };
+                agent_connections[curAgentName].settings.blocked_actions = [];
+            }
+        });
+
+        socket.on('spawn-builders', async (req = {}, callback) => {
+            const cb = typeof callback === 'function' ? callback : () => {};
+            try {
+                const repoRoot = path.resolve(__dirname, '../..');
+                const absTaskPath = path.isAbsolute(req.taskPath || '')
+                    ? req.taskPath
+                    : path.resolve(repoRoot, req.taskPath || '');
+                if (!req.taskPath || !existsSync(absTaskPath)) {
+                    cb({ success: false, error: `Task file not found: ${req.taskPath}` });
+                    return;
+                }
+                const taskFile = JSON.parse(readFileSync(absTaskPath, 'utf8'));
+                const taskId = req.taskId || Object.keys(taskFile)[0];
+                const taskData = taskFile[taskId];
+                if (!taskData) {
+                    cb({ success: false, error: `No task entry found in ${req.taskPath}` });
+                    return;
+                }
+                const baseConn = agent_connections[curAgentName] || Object.values(agent_connections)[0];
+                if (!baseConn?.settings) {
+                    cb({ success: false, error: 'No active agent settings template available to spawn builders.' });
+                    return;
+                }
+                const profiles = Array.isArray(req.profiles) ? req.profiles : [];
+                const spawned = [];
+                const skipped = [];
+                for (const pPath of profiles) {
+                    const absProf = path.isAbsolute(pPath) ? pPath : path.resolve(repoRoot, pPath);
+                    if (!existsSync(absProf)) {
+                        skipped.push(`${pPath} (not found)`);
+                        continue;
+                    }
+                    const profile = JSON.parse(readFileSync(absProf, 'utf8'));
+                    if (agent_connections[profile.name]) {
+                        skipped.push(`${profile.name} (already registered)`);
+                        continue;
+                    }
+                    const builderSettings = {
+                        ...JSON.parse(JSON.stringify(baseConn.settings)),
+                        profile,
+                        blocked_actions: [],
+                        task: { ...taskData, task_id: taskId },
+                    };
+                    const res = await mindcraft.createAgent(builderSettings);
+                    if (res.success) spawned.push(profile.name);
+                    else skipped.push(`${profile.name} (${res.error})`);
+                }
+                agentsStatusUpdate();
+                cb({ success: true, spawned, skipped });
+            } catch (err) {
+                cb({ success: false, error: err.message });
+            }
         });
     });
 

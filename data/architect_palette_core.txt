@@ -1,0 +1,27 @@
+### COMPRESSED ARCHITECTURAL STAPLES (Minecraft 1.21.4)
+Use exact plain block IDs (no "minecraft:" prefix). State tags like [facing=north], [axis=y], [half=bottom], [hanging=true] are added automatically by the compiler when appropriate.
+
+WOOD SETS (each has *_planks, *_stairs, *_slab, *_fence, *_fence_gate, *_trapdoor, *_door, *_log, stripped_*_log):
+- oak (#a2834f): light golden-tan / honey planks (paler than spruce; oak_door has 2x2 top windows) | stripped_oak_log: light golden-tan beam
+- spruce (#735531): medium milk-chocolate brown planks (classic medieval timber; spruce_door is solid iron-banded planks, no windows) | stripped_spruce_log: medium milk-chocolate beam
+- dark_oak (#432b14): very dark espresso / dark-chocolate planks & logs (dark_oak_door is dark panelled, no windows)
+- birch (#c0af79): pale cream-blonde planks & white spotted bark | stripped_birch_log: pale cream beam
+- acacia (#a85a32): warm orange-terracotta planks | stripped_acacia_log: warm orange beam
+- jungle (#a07351): warm pinkish-tan planks | mangrove (#763631): deep reddish-mahogany planks | cherry (#e3b3ad): soft pastel pink planks | pale_oak (#e4dad8): pale warm-white planks
+
+STONE & MASONRY SETS (most have block, *_stairs, *_slab, *_wall):
+- Cool Grey: stone, cobblestone, mossy_cobblestone, stone_bricks, mossy_stone_bricks, cracked_stone_bricks, chiseled_stone_bricks, andesite, polished_andesite, smooth_stone
+- Pale / White: diorite, polished_diorite, calcite (warm white plaster), quartz_block, quartz_pillar, smooth_sandstone, sandstone
+- Dark / Slate: cobbled_deepslate, deepslate_bricks, deepslate_tiles (dark shingled roof), tuff, tuff_bricks (muted olive-grey), blackstone, polished_blackstone_bricks
+- Warm / Brick: bricks (red-orange clay), mud_bricks (earthy tan), packed_mud, granite, polished_granite
+
+PLASTER / WALL COLOR BLOCKS:
+- Terracotta (muted matte plaster — best for painted stucco/terracotta walls): white_terracotta (cream), light_gray_terracotta (taupe), gray_terracotta (warm charcoal), terracotta (burnt sienna), orange_terracotta (burnt orange), yellow_terracotta (ochre), cyan_terracotta (muted blue-grey), light_blue_terracotta (matte slate-blue), brown_terracotta, red_terracotta, green_terracotta
+- Concrete (bright crisp flat plaster): white_concrete, light_gray_concrete, gray_concrete, light_blue_concrete, etc. (NEVER use black_concrete for dark openings!)
+
+OPENINGS, FOLIAGE & EXTERIOR PROPS:
+- Windows: glass_pane (clear), black_stained_glass_pane (dark smoked window), gray_stained_glass_pane, tinted_glass, iron_bars
+- Doors: use fill="air" for open 2x3 doorways, or oak_door / spruce_door / dark_oak_door / acacia_door for closed doors
+- Awnings / Porch Trim: *_trapdoor (thin top/bottom overhang), *_slab (half-height canopy), *_fence, *_fence_gate, stone_brick_wall, brick_wall
+- Foliage: oak_leaves (lush medium green bush/hedge), spruce_leaves (dark pine), birch_leaves (bright green), azalea_leaves (dense rich green), flowering_azalea_leaves (with pink blossoms), moss_block, moss_carpet
+- Props & Lighting: lantern (warm iron lantern, hanging=true under fence/eaves), torch, barrel (cozy banded wood barrel), chest, bookshelf, hay_block, campfire, flower_pot

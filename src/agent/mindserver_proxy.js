@@ -79,6 +79,25 @@ class MindServerProxy {
             }
         });
 
+        this.socket.on('architect-progress', (evt) => {
+            if (evt?.message) console.log(`[Architect] ${evt.message}`);
+        });
+
+        this.socket.on('load-blueprint', async (payload) => {
+            try {
+                if (this.agent && payload?.taskData) {
+                    const msg = await this.agent.loadDynamicConstructionTask(
+                        payload.taskData,
+                        payload.taskId,
+                        payload.taskPath
+                    );
+                    console.log(`[${this.agent.name}] ${msg}`);
+                }
+            } catch (error) {
+                console.error('Error loading dynamic blueprint:', error);
+            }
+        });
+
         // Request settings and wait for response
         await new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
@@ -133,4 +152,36 @@ export function sendBotChatToServer(agentName, json) {
 // for sending general output to server for display
 export function sendOutputToServer(agentName, message) {
     serverProxy.getSocket().emit('bot-output', agentName, message);
+}
+
+export function requestArchitectRun(payload, timeoutMs = 300000) {
+    return new Promise((resolve, reject) => {
+        const socket = serverProxy.getSocket();
+        if (!socket || !serverProxy.connected) {
+            reject(new Error('Not connected to MindServer.'));
+            return;
+        }
+        const timer = setTimeout(() => reject(new Error('Architect job timed out.')), timeoutMs);
+        socket.emit('run-architect', payload, (res) => {
+            clearTimeout(timer);
+            if (res?.success) resolve(res);
+            else reject(new Error(res?.error || 'Architect job failed.'));
+        });
+    });
+}
+
+export function requestSpawnBuilders(payload, timeoutMs = 30000) {
+    return new Promise((resolve, reject) => {
+        const socket = serverProxy.getSocket();
+        if (!socket || !serverProxy.connected) {
+            reject(new Error('Not connected to MindServer.'));
+            return;
+        }
+        const timer = setTimeout(() => reject(new Error('Spawn builders timed out.')), timeoutMs);
+        socket.emit('spawn-builders', payload, (res) => {
+            clearTimeout(timer);
+            if (res?.success) resolve(res);
+            else reject(new Error(res?.error || 'Failed to spawn builders.'));
+        });
+    });
 }

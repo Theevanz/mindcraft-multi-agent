@@ -251,6 +251,38 @@ export class Agent {
         convoManager.endAllConversations();
     }
 
+    async loadDynamicConstructionTask(taskData, taskId, taskPath = null) {
+        if (!taskData || !taskData.blueprint) {
+            return 'Invalid construction task data.';
+        }
+        const resolvedId = taskId || taskData.task_id || 'generated_building';
+        const dataCopy = { ...taskData, task_id: resolvedId };
+        this.task = new Task(this, dataCopy, Date.now());
+        try {
+            serverProxy.getSocket()?.emit('persist-agent-task', { taskData: dataCopy, taskId: resolvedId });
+        } catch { /* ignore */ }
+        const onlineNames = serverProxy.getAgents().filter((a) => a.in_game).map((a) => a.name);
+        this.task.updateAvailableAgents(onlineNames);
+        this.blocked_actions = (this.blocked_actions || []).filter(
+            (c) => !['!checkBlueprintLevel', '!buildBlueprintLevel', '!getBlueprintLevel', '!checkBlueprint', '!getBlueprint'].includes(c)
+        );
+        this.blueprint_stuck = {};
+        this.blueprint_clean = {};
+        this.blueprint_cell_fails = {};
+        this.blueprint_vacate_rounds = {};
+        this.blueprint_dodge_count = 0;
+        this.blueprint_parked = false;
+        this.blueprint_last_placed_at = Date.now();
+        if (this.bot?.modes) {
+            for (const m of ['unstuck', 'item_collecting', 'elbow_room', 'torch_placing']) {
+                this.bot.modes.setOn(m, false);
+            }
+        }
+        await this.task.setAgentGoal();
+        const lvls = dataCopy.blueprint.levels?.length || 0;
+        return `Loaded blueprint "${resolvedId}" (${lvls} levels${taskPath ? ` from ${taskPath}` : ''}). Starting build!`;
+    }
+
     async handleMessage(source, message, max_responses=null) {
         await this.checkTaskDone();
         if (!source || !message) {
