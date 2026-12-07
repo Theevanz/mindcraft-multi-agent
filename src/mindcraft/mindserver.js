@@ -298,7 +298,7 @@ export function createMindServer(host_public = false, port = 8080) {
             const repoRoot = path.resolve(__dirname, '../..');
             const cliPath = path.resolve(__dirname, '../architect/cli.js');
             const profile = req.profile || './profiles/muse1.json';
-            const rounds = Math.max(1, Math.min(3, Math.floor(Number(req.rounds) || 2)));
+            const rounds = Math.max(1, Math.min(6, Math.floor(Number(req.rounds) || 6)));
             const origin = Array.isArray(req.origin) && req.origin.length === 3
                 ? req.origin.map((v) => Math.floor(Number(v) || 0)).join(',')
                 : '0,-60,0';
@@ -310,7 +310,7 @@ export function createMindServer(host_public = false, port = 8080) {
                 '--image', String(req.imagePath),
                 '--profile', String(profile),
                 '--rounds', String(rounds),
-                '--origin', origin,
+                `--origin=${origin}`,
                 '--agents', String(agentCount),
                 '--json-events',
             ];

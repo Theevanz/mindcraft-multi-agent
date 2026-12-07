@@ -1201,7 +1201,7 @@ export const actionsList = [
         description: 'Spawn the headless Muse Architect to analyze an image, reimagine the full 3D building, critique offline renders, save receipts, and load the blueprint onto all online builder bots.',
         params: {
             'image_path': { type: 'string', description: 'Repo-relative image path (e.g. "experiments/hut.png") or http(s) URL.' },
-            'rounds': { type: 'int', description: 'Synthesis + visual self-critique rounds (1-3, default 2).', domain: [1, 4] }
+            'rounds': { type: 'int', description: 'Max synthesis + visual grade rounds (1-6, default 6 = R1 + up to 5 revisions with early exit).', domain: [1, 7] }
         },
         perform: async function (agent, image_path, rounds) {
             const p = agent.bot.entity.position;

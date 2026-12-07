@@ -61,7 +61,18 @@ function ensurePersistentLeaves(blockStr) {
 
 const OPPOSITE_SIDE = { south: 'north', north: 'south', west: 'east', east: 'west' };
 
-function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, set, get }) {
+function edgeFacing(x, z, xMin, xMax, zMin, zMax, inward = true) {
+    let outward = 'north';
+    if (z === zMin && x > xMin && x < xMax) outward = 'north';
+    else if (z === zMax && x > xMin && x < xMax) outward = 'south';
+    else if (x === xMin) outward = 'west';
+    else if (x === xMax) outward = 'east';
+    else if (z === zMin) outward = 'north';
+    else if (z === zMax) outward = 'south';
+    return inward ? OPPOSITE_SIDE[outward] : outward;
+}
+
+function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, set, get, shouldSkipCorbel = null }) {
     if (!top || top.style === 'none') return { ridgeCapY: null };
     const style = top.style || 'flat';
     const oh = top.overhang || 0;
@@ -97,13 +108,10 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                 for (let x = xMin; x <= xMax; x++) {
                     const onPerim = x === xMin || x === xMax || z === zMin || z === zMax;
                     if (!onPerim) continue;
+                    if (shouldSkipCorbel && shouldSkipCorbel(x, y0 - 1, z)) continue;
                     let blk;
                     if (isCorbelStair) {
-                        let facing = 'north';
-                        if (z === zMin && x > xMin && x < xMax) facing = 'south';
-                        else if (z === zMax && x > xMin && x < xMax) facing = 'north';
-                        else if (x === xMin) facing = 'east';
-                        else if (x === xMax) facing = 'west';
+                        const facing = edgeFacing(x, z, xMin, xMax, zMin, zMax, true);
                         blk = withState(pick(corbelSample), { facing, half: 'top' });
                     } else {
                         blk = pick(corbelSample);
@@ -138,20 +146,54 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
 
         if (style === 'crenellated') {
             const crenY = pEndY + 1;
-            const solidCren = top.crenellation_style === 'solid';
+            const crenStyle = top.crenellation_style || 'alternating';
+            const placeOrientedCren = (x, z, rawMat, inward = true) => {
+                const base = parseBlockString(rawMat).name;
+                if (base.endsWith('_stairs')) {
+                    const facing = edgeFacing(x, z, xMin, xMax, zMin, zMax, inward);
+                    return withState(rawMat, { facing, half: 'bottom' });
+                }
+                if (base.endsWith('_slab')) {
+                    return withState(rawMat, { type: 'bottom' });
+                }
+                return rawMat;
+            };
             for (let z = zMin; z <= zMax; z++) {
                 for (let x = xMin; x <= xMax; x++) {
                     const onPerim = x === xMin || x === xMax || z === zMin || z === zMax;
                     if (!onPerim) continue;
-                    if (solidCren) {
-                        set(x, crenY, z, pick(cMat));
-                        continue;
-                    }
                     const isCorner = (x === xMin || x === xMax) && (z === zMin || z === zMax);
                     const onHoriz = (z === zMin || z === zMax) && (x - xMin) % 2 === 0 && x < xMax - 1;
                     const onVert = (x === xMin || x === xMax) && (z - zMin) % 2 === 0 && z < zMax - 1;
-                    if (isCorner || onHoriz || onVert) {
-                        set(x, crenY, z, pick(cMat));
+                    const isMerlonPos = isCorner || onHoriz || onVert;
+
+                    if (crenStyle === 'solid') {
+                        set(x, crenY, z, placeOrientedCren(x, z, pick(cMat), true));
+                    } else if (crenStyle === 'stairs_alternating') {
+                        if (isCorner) {
+                            set(x, crenY, z, pick(pMat));
+                        } else if (isMerlonPos) {
+                            set(x, crenY, z, placeOrientedCren(x, z, pick(cMat), true));
+                        }
+                    } else if (crenStyle === 'slab_alternating') {
+                        if (isMerlonPos) {
+                            set(x, crenY, z, pick(pMat));
+                        } else {
+                            set(x, crenY, z, placeOrientedCren(x, z, pick(cMat), true));
+                        }
+                    } else if (crenStyle === 'stairs_outward') {
+                        if (isMerlonPos) {
+                            set(x, crenY, z, placeOrientedCren(x, z, pick(cMat), false));
+                        }
+                    } else if (crenStyle === 'stairs_inward') {
+                        if (isMerlonPos) {
+                            set(x, crenY, z, placeOrientedCren(x, z, pick(cMat), true));
+                        }
+                    } else {
+                        // 'alternating' | 'wall_alternating'
+                        if (isMerlonPos) {
+                            set(x, crenY, z, placeOrientedCren(x, z, pick(cMat), true));
+                        }
                     }
                 }
             }
@@ -170,13 +212,24 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
 
     if (style === 'gable') {
         const ridgeAlongX = top.ridge_axis === 'x';
+        const isSteep = top.pitch === 'steep';
         const span = ridgeAlongX ? d : w;
         const halfSpan = Math.ceil(span / 2);
-        const maxSteps = Math.min(Math.max(1, rh), halfSpan + oh);
+        const maxSteps = Math.min(Math.max(1, rh), isSteep ? (halfSpan + oh) * 2 : (halfSpan + oh));
+
+        const pickSlopeCell = (isGableEdge, facing, isSlopeEdge) => {
+            const matRef = (isGableEdge && top.barge_material) ? top.barge_material : top.slope_material;
+            const blk = pick(matRef);
+            const base = parseBlockString(blk).name;
+            if (base.endsWith('_stairs') && isSlopeEdge) {
+                return withState(blk, { facing, half: 'bottom' });
+            }
+            return blk;
+        };
 
         for (let k = 0; k < maxSteps; k++) {
             const y = y0 + k;
-            const inset = k - oh;
+            const inset = (isSteep ? Math.floor(k / 2) : k) - oh;
 
             if (ridgeAlongX) {
                 const zLow = z0 + inset;
@@ -184,15 +237,12 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                 if (zLow > zHigh) break;
 
                 for (let x = x0 - oh; x <= x0 + w - 1 + oh; x++) {
+                    const isGableEdge = x === x0 - oh || x === x0 + w - 1 + oh;
                     if (zLow === zHigh) {
-                        set(x, y, zLow, pick(top.fill_material));
+                        set(x, y, zLow, (isGableEdge && top.barge_material) ? pick(top.barge_material) : pick(top.fill_material));
                     } else {
-                        const northBlk = isStairSlope
-                            ? withState(pick(top.slope_material), { facing: 'south', half: 'bottom' })
-                            : pick(top.slope_material);
-                        const southBlk = isStairSlope
-                            ? withState(pick(top.slope_material), { facing: 'north', half: 'bottom' })
-                            : pick(top.slope_material);
+                        const northBlk = pickSlopeCell(isGableEdge, 'south', true);
+                        const southBlk = pickSlopeCell(isGableEdge, 'north', true);
 
                         set(x, y, zLow, northBlk);
                         set(x, y, zHigh, southBlk);
@@ -235,13 +285,10 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                 if (xLow > xHigh) break;
 
                 for (let z = z0 - oh; z <= z0 + d - 1 + oh; z++) {
+                    const isGableEdge = z === z0 - oh || z === z0 + d - 1 + oh;
                     const isSlopeEdge = xLow !== xHigh;
-                    const westBlk = isStairSlope && isSlopeEdge
-                        ? withState(pick(top.slope_material), { facing: 'east', half: 'bottom' })
-                        : pick(top.slope_material);
-                    const eastBlk = isStairSlope && isSlopeEdge
-                        ? withState(pick(top.slope_material), { facing: 'west', half: 'bottom' })
-                        : pick(top.slope_material);
+                    const westBlk = pickSlopeCell(isGableEdge, 'east', isSlopeEdge);
+                    const eastBlk = pickSlopeCell(isGableEdge, 'west', isSlopeEdge);
 
                     set(xLow, y, z, westBlk);
                     set(xHigh, y, z, eastBlk);
@@ -249,7 +296,7 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                     if (z >= z0 && z <= z0 + d - 1) {
                         if (xLow + 1 <= x0 + w - 1 && xLow + 1 < xHigh) set(xLow + 1, y, z, pick(top.fill_material));
                         if (xHigh - 1 >= x0 && xHigh - 1 > xLow) set(xHigh - 1, y, z, pick(top.fill_material));
-                        if (xLow === xHigh) set(xLow, y, z, pick(top.fill_material));
+                        if (xLow === xHigh) set(xLow, y, z, (isGableEdge && top.barge_material) ? pick(top.barge_material) : pick(top.fill_material));
                     }
                 }
 
@@ -378,36 +425,40 @@ export function compileSpecToBlueprint(
     };
     const get = (x, y, z) => grid.get(key(x, y, z)) || 'air';
 
+    const compoundOnly = Boolean(spec.dimensions?.compound_only);
+
     // 1. Optional interior floor(s) (y=0 plus any multi-story levels)
     const floorYs = Array.isArray(spec.floor?.levels)
         ? spec.floor.levels
         : (spec.floor?.enabled ? [0] : []);
-    for (const fy of floorYs) {
-        for (let z = 0; z < D; z++) {
-            for (let x = 0; x < W; x++) {
-                set(x, fy, z, pick(spec.floor.material));
-            }
-        }
-    }
-
-    // 2. Wall bands (south z=D-1, north z=0, west x=0, east x=W-1)
-    for (const band of spec.walls.bands) {
-        const sides = new Set(band.sides || ['south', 'north', 'west', 'east']);
-        for (let y = band.y_from; y <= band.y_to; y++) {
+    if (!compoundOnly) {
+        for (const fy of floorYs) {
             for (let z = 0; z < D; z++) {
                 for (let x = 0; x < W; x++) {
-                    const isSouth = z === D - 1;
-                    const isNorth = z === 0;
-                    const isWest = x === 0;
-                    const isEast = x === W - 1;
-                    if (!isSouth && !isNorth && !isWest && !isEast) continue;
-                    const matchSide =
-                        (isSouth && sides.has('south')) ||
-                        (isNorth && sides.has('north')) ||
-                        (isWest && sides.has('west')) ||
-                        (isEast && sides.has('east'));
-                    if (matchSide) {
-                        set(x, y, z, pick(band.material));
+                    set(x, fy, z, pick(spec.floor.material));
+                }
+            }
+        }
+
+        // 2. Wall bands (south z=D-1, north z=0, west x=0, east x=W-1)
+        for (const band of spec.walls.bands) {
+            const sides = new Set(band.sides || ['south', 'north', 'west', 'east']);
+            for (let y = band.y_from; y <= band.y_to; y++) {
+                for (let z = 0; z < D; z++) {
+                    for (let x = 0; x < W; x++) {
+                        const isSouth = z === D - 1;
+                        const isNorth = z === 0;
+                        const isWest = x === 0;
+                        const isEast = x === W - 1;
+                        if (!isSouth && !isNorth && !isWest && !isEast) continue;
+                        const matchSide =
+                            (isSouth && sides.has('south')) ||
+                            (isNorth && sides.has('north')) ||
+                            (isWest && sides.has('west')) ||
+                            (isEast && sides.has('east'));
+                        if (matchSide) {
+                            set(x, y, z, pick(band.material));
+                        }
                     }
                 }
             }
@@ -416,7 +467,7 @@ export function compileSpecToBlueprint(
 
     // 3. Helper for corner posts (applied after trim & openings so corners stay intact)
     const applyCorners = () => {
-        if (!spec.walls.corners) return;
+        if (compoundOnly || !spec.walls.corners) return;
         const { material, y_from, y_to } = spec.walls.corners;
         const cornerCoords = [
             [0, 0], [W - 1, 0], [0, D - 1], [W - 1, D - 1],
@@ -435,53 +486,168 @@ export function compileSpecToBlueprint(
     applyCorners();
 
     // 4. Wall horizontal trim rings (plus roof.eaves_trim fallback at top wall row)
-    const trimList = [...(spec.walls.trim || [])];
-    if (spec.roof?.eaves_trim && !trimList.some((t) => t.y === WH - 1)) {
-        trimList.push({
-            y: WH - 1,
-            material: spec.roof.eaves_trim,
-            sides: ['south', 'north', 'west', 'east'],
-            protrude: false,
-        });
-    }
-    for (const tr of trimList) {
-        const sides = new Set(tr.sides || ['south', 'north', 'west', 'east']);
-        const off = tr.protrude ? 1 : 0;
-        const pickHorizontalTrim = (axis) => {
-            let blk = pick(tr.material);
-            const base = parseBlockString(blk).name;
-            if (base.includes('log') || base.includes('pillar') || base.includes('stem')) {
-                blk = withState(blk, { axis });
+    if (!compoundOnly) {
+        const trimList = [...(spec.walls.trim || [])];
+        if (spec.roof?.eaves_trim && !trimList.some((t) => t.y === WH - 1)) {
+            trimList.push({
+                y: WH - 1,
+                material: spec.roof.eaves_trim,
+                sides: ['south', 'north', 'west', 'east'],
+                protrude: false,
+            });
+        }
+        for (const tr of trimList) {
+            const sides = new Set(tr.sides || ['south', 'north', 'west', 'east']);
+            const off = tr.protrude ? 1 : 0;
+            const pickHorizontalTrim = (axis) => {
+                let blk = pick(tr.material);
+                const base = parseBlockString(blk).name;
+                if (base.includes('log') || base.includes('pillar') || base.includes('stem')) {
+                    blk = withState(blk, { axis });
+                }
+                return blk;
+            };
+            for (let x = -off; x <= W - 1 + off; x++) {
+                if (sides.has('south') && x >= 0 - off && x <= W - 1 + off) set(x, tr.y, D - 1 + off, pickHorizontalTrim('x'));
+                if (sides.has('north') && x >= 0 - off && x <= W - 1 + off) set(x, tr.y, 0 - off, pickHorizontalTrim('x'));
             }
-            return blk;
-        };
-        for (let x = -off; x <= W - 1 + off; x++) {
-            if (sides.has('south') && x >= 0 - off && x <= W - 1 + off) set(x, tr.y, D - 1 + off, pickHorizontalTrim('x'));
-            if (sides.has('north') && x >= 0 - off && x <= W - 1 + off) set(x, tr.y, 0 - off, pickHorizontalTrim('x'));
+            for (let z = 0; z < D; z++) {
+                if (sides.has('west')) set(0 - off, tr.y, z, pickHorizontalTrim('z'));
+                if (sides.has('east')) set(W - 1 + off, tr.y, z, pickHorizontalTrim('z'));
+            }
         }
-        for (let z = 0; z < D; z++) {
-            if (sides.has('west')) set(0 - off, tr.y, z, pickHorizontalTrim('z'));
-            if (sides.has('east')) set(W - 1 + off, tr.y, z, pickHorizontalTrim('z'));
+        applyCorners();
+
+        const orientAxisBlock = (blk, axis) => {
+            const base = parseBlockString(blk).name;
+            return (base.includes('log') || base.includes('pillar') || base.includes('stem'))
+                ? withState(blk, { axis })
+                : blk;
+        };
+
+        // 4a-bis. Structured Timber Framing (regular vertical studs + optional horizontal beams)
+        if (spec.walls.timber_frame) {
+            const tf = spec.walls.timber_frame;
+            const tfSides = new Set(tf.sides || ['south', 'north', 'west', 'east']);
+            const applySideFrame = (sideName, len, horizAxis, coordFn) => {
+                if (!tfSides.has(sideName)) return;
+                for (let u = 0; u < len; u++) {
+                    const [fx, fz] = coordFn(u);
+                    const isStud = u === 0 || u === len - 1 || (u % tf.spacing === 0);
+                    if (isStud) {
+                        for (let y = tf.y_from; y <= tf.y_to; y++) {
+                            set(fx, y, fz, orientAxisBlock(pick(tf.material), 'y'));
+                        }
+                    }
+                    for (const hy of tf.horizontal_y || []) {
+                        if (hy < WH) {
+                            set(fx, hy, fz, orientAxisBlock(pick(tf.material), horizAxis));
+                        }
+                    }
+                }
+            };
+            applySideFrame('south', W, 'x', (u) => [u, D - 1]);
+            applySideFrame('north', W, 'x', (u) => [u, 0]);
+            applySideFrame('west', D, 'z', (u) => [0, u]);
+            applySideFrame('east', D, 'z', (u) => [W - 1, u]);
+            applyCorners();
         }
     }
-    applyCorners();
 
     // 4b. Main Building Roof (compiled before volumes & openings so towers/openings cut cleanly)
     const roofBaseY = WH;
-    const { ridgeCapY } = compileTopStructure({
-        x0: 0,
-        y0: roofBaseY,
-        z0: 0,
-        w: W,
-        d: D,
-        top: spec.roof,
-        defaultRoofHeight: RH,
-        pick,
-        set,
-        get,
-    });
+    let ridgeCapY = null;
+    if (!compoundOnly) {
+        const roofRes = compileTopStructure({
+            x0: 0,
+            y0: roofBaseY,
+            z0: 0,
+            w: W,
+            d: D,
+            top: spec.roof,
+            defaultRoofHeight: RH,
+            pick,
+            set,
+            get,
+        });
+        ridgeCapY = roofRes.ridgeCapY;
+
+        if (spec.walls?.timber_frame?.include_gable && spec.roof?.style === 'gable') {
+            const tf = spec.walls.timber_frame;
+            const tfSides = new Set(tf.sides || ['south', 'north', 'west', 'east']);
+            const oh = spec.roof.overhang || 0;
+            const isSteep = spec.roof.pitch === 'steep';
+            const rh = Math.max(1, RH);
+            const horizSet = new Set(tf.horizontal_y || []);
+            const orientAxis = (blk, axis) => {
+                const base = parseBlockString(blk).name;
+                return (base.includes('log') || base.includes('pillar') || base.includes('stem'))
+                    ? withState(blk, { axis })
+                    : blk;
+            };
+            for (let k = 0; k < rh; k++) {
+                const y = roofBaseY + k;
+                const inset = (isSteep ? Math.floor(k / 2) : k) - oh;
+                if (spec.roof.ridge_axis === 'z') {
+                    const xLow = inset;
+                    const xHigh = W - 1 - inset;
+                    if (xLow > xHigh) break;
+                    for (let x = Math.max(0, xLow + 1); x <= Math.min(W - 1, xHigh - 1); x++) {
+                        const isStud = x === 0 || x === W - 1 || (x % tf.spacing === 0);
+                        const isHoriz = horizSet.has(y);
+                        if (!isStud && !isHoriz) continue;
+                        const blk = isHoriz ? orientAxis(pick(tf.material), 'x') : orientAxis(pick(tf.material), 'y');
+                        if (tfSides.has('south') && get(x, y, D - 1) !== 'air') set(x, y, D - 1, blk);
+                        if (tfSides.has('north') && get(x, y, 0) !== 'air') set(x, y, 0, blk);
+                    }
+                } else {
+                    const zLow = inset;
+                    const zHigh = D - 1 - inset;
+                    if (zLow > zHigh) break;
+                    for (let z = Math.max(0, zLow + 1); z <= Math.min(D - 1, zHigh - 1); z++) {
+                        const isStud = z === 0 || z === D - 1 || (z % tf.spacing === 0);
+                        const isHoriz = horizSet.has(y);
+                        if (!isStud && !isHoriz) continue;
+                        const blk = isHoriz ? orientAxis(pick(tf.material), 'z') : orientAxis(pick(tf.material), 'y');
+                        if (tfSides.has('west') && get(0, y, z) !== 'air') set(0, y, z, blk);
+                        if (tfSides.has('east') && get(W - 1, y, z) !== 'air') set(W - 1, y, z, blk);
+                    }
+                }
+            }
+        }
+    }
 
     // 4c. Compositional Volumes (towers, forebuildings, wings, upper tiers)
+    const mergedBoxes = [];
+    if (!compoundOnly && (spec.volumes || []).some((v) => v.open_shared_walls)) {
+        mergedBoxes.push({
+            id: '__main__',
+            x: 0,
+            y: 0,
+            z: 0,
+            width: W,
+            depth: D,
+            height: WH,
+            floor_material: spec.floor?.material || 'spruce_planks',
+            floor_levels: floorYs,
+            top: spec.roof,
+        });
+    }
+    for (const v of spec.volumes || []) {
+        if (v.hollow && v.open_shared_walls) {
+            mergedBoxes.push(v);
+        }
+    }
+    const shouldSkipCorbel = (selfId) => (x, y, z) => {
+        for (const mb of mergedBoxes) {
+            if (mb.id === selfId) continue;
+            if (x >= mb.x && x < mb.x + mb.width && z >= mb.z && z < mb.z + mb.depth && y >= mb.y && y < mb.y + mb.height) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     const volumeMap = new Map();
     for (const v of spec.volumes || []) {
         volumeMap.set(v.id, v);
@@ -569,7 +735,86 @@ export function compileSpecToBlueprint(
                 pick,
                 set,
                 get,
+                shouldSkipCorbel: v.open_shared_walls ? shouldSkipCorbel(v.id) : null,
             });
+        }
+    }
+
+    // 4d. Multi-Wing Seam Merging (L-shapes / U-shapes / T-shapes with open_shared_walls)
+    if (mergedBoxes.length >= 2) {
+        const inBoxXZ = (b, x, z) => x >= b.x && x < b.x + b.width && z >= b.z && z < b.z + b.depth;
+        const boxesAtY = (x, y, z) => mergedBoxes.filter((b) => inBoxXZ(b, x, z) && y >= b.y && y < b.y + b.height);
+        const all8NeighborsInUnion = (x, y, z) => {
+            for (let dz = -1; dz <= 1; dz++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    if (boxesAtY(x + dx, y, z + dz).length === 0) return false;
+                }
+            }
+            return true;
+        };
+        const mx0 = Math.min(...mergedBoxes.map((b) => b.x));
+        const mx1 = Math.max(...mergedBoxes.map((b) => b.x + b.width - 1));
+        const mz0 = Math.min(...mergedBoxes.map((b) => b.z));
+        const mz1 = Math.max(...mergedBoxes.map((b) => b.z + b.depth - 1));
+        const my0 = Math.min(...mergedBoxes.map((b) => b.y));
+        const my1 = Math.max(...mergedBoxes.map((b) => b.y + b.height - 1));
+
+        for (let z = mz0; z <= mz1; z++) {
+            for (let x = mx0; x <= mx1; x++) {
+                for (let y = my0; y <= my1; y++) {
+                    const cov = boxesAtY(x, y, z);
+                    if (cov.length === 0) continue;
+                    const onAnyBoundary = cov.some(
+                        (b) => x === b.x || x === b.x + b.width - 1 || z === b.z || z === b.z + b.depth - 1
+                    );
+                    if (!onAnyBoundary) continue;
+                    if (!all8NeighborsInUnion(x, y, z)) continue;
+
+                    const isFloor = cov.some((b) => (b.floor_levels || []).includes(y - b.y));
+                    if (isFloor) {
+                        const floorMat = cov.find((b) => b.floor_material)?.floor_material || spec.floor?.material || 'spruce_planks';
+                        set(x, y, z, pick(floorMat));
+                    } else {
+                        set(x, y, z, 'air');
+                    }
+                }
+
+                // Roof / terrace / parapet seam continuity across equal-height connected wings
+                const covAll = mergedBoxes.filter((b) => inBoxXZ(b, x, z));
+                if (covAll.length === 0) continue;
+                const maxTopY = Math.max(...covAll.map((b) => b.y + b.height));
+                const all8AtTop = (() => {
+                    for (let dz = -1; dz <= 1; dz++) {
+                        for (let dx = -1; dx <= 1; dx++) {
+                            const hasWing = mergedBoxes.some(
+                                (b) => inBoxXZ(b, x + dx, z + dz) && (b.y + b.height) >= maxTopY
+                            );
+                            if (!hasWing) return false;
+                        }
+                    }
+                    return true;
+                })();
+                if (!all8AtTop) continue;
+
+                const topWings = covAll.filter((b) => (b.y + b.height) === maxTopY && b.top);
+                if (topWings.length === 0) continue;
+                const onTopBoundary = topWings.some(
+                    (b) => x === b.x || x === b.x + b.width - 1 || z === b.z || z === b.z + b.depth - 1
+                        || (b.top?.corbel_overhang === 1 && (x === b.x - 1 || x === b.x + b.width || z === b.z - 1 || z === b.z + b.depth))
+                );
+                if (!onTopBoundary) continue;
+
+                const deckWing = topWings.find((b) => ['crenellated', 'terrace', 'flat'].includes(b.top?.style));
+                if (deckWing) {
+                    const hasCorbel = (deckWing.top.corbel_overhang || 0) === 1;
+                    const deckY = hasCorbel ? maxTopY : maxTopY - 1;
+                    const deckMat = deckWing.top.terrace_material || deckWing.top.fill_material || 'spruce_planks';
+                    for (let ry = maxTopY; ry <= maxTopY + 4; ry++) {
+                        set(x, ry, z, 'air');
+                    }
+                    set(x, deckY, z, pick(deckMat));
+                }
+            }
         }
     }
 
@@ -582,45 +827,60 @@ export function compileSpecToBlueprint(
     };
 
     for (const op of spec.openings || []) {
+        if (compoundOnly && !op.volume) continue;
         const tv = op.volume ? volumeMap.get(op.volume) : null;
         const box = tv
             ? { bx: tv.x, by: tv.y, bz: tv.z, bw: tv.width, bd: tv.depth, bh: tv.height }
             : { bx: 0, by: 0, bz: 0, bw: W, bd: D, bh: WH };
+        const topObj = tv ? tv.top : spec.roof;
+        const topRoofH = tv ? (topObj?.roof_height ?? 3) : RH;
+        const inGableFace = topObj?.style === 'gable'
+            && ((topObj.ridge_axis === 'z' && (op.side === 'south' || op.side === 'north'))
+                || (topObj.ridge_axis === 'x' && (op.side === 'west' || op.side === 'east')));
+        const wallTopY = box.by + box.bh;
+        const maxBoxY = wallTopY + (inGableFace ? Math.max(0, topRoofH) : 0);
         const sideLen = (op.side === 'south' || op.side === 'north') ? box.bw : box.bd;
         const u0 = Math.max(1, op.x_offset);
         const u1 = Math.min(sideLen - 2, u0 + op.width - 1);
         const y0 = box.by + op.y_from;
-        const y1 = Math.min(box.by + box.bh - 1, y0 + op.height - 1);
+        const y1 = Math.min(maxBoxY - 1, y0 + op.height - 1);
 
-        // Frame sides (never overwrite corner columns u=0 or u=sideLen-1)
+        // Frame sides (never overwrite corner columns u=0 or u=sideLen-1, or cut outside gable)
         const sideFrame = op.frame_sides || op.frame;
         const topFrame = op.frame_top || op.frame;
         if (sideFrame) {
             for (let y = y0; y <= y1; y++) {
                 if (u0 - 1 >= 1) {
                     const [fx, fz] = wallCellForSide(op.side, u0 - 1, 0, box);
-                    set(fx, y, fz, pick(sideFrame));
+                    if (y < wallTopY || get(fx, y, fz) !== 'air') set(fx, y, fz, pick(sideFrame));
                 }
                 if (u1 + 1 <= sideLen - 2) {
                     const [fx, fz] = wallCellForSide(op.side, u1 + 1, 0, box);
-                    set(fx, y, fz, pick(sideFrame));
+                    if (y < wallTopY || get(fx, y, fz) !== 'air') set(fx, y, fz, pick(sideFrame));
                 }
             }
         }
-        if (topFrame && y1 + 1 < box.by + box.bh) {
+        if (topFrame && y1 + 1 < maxBoxY) {
             const fStart = sideFrame ? Math.max(1, u0 - 1) : u0;
             const fEnd = sideFrame ? Math.min(sideLen - 2, u1 + 1) : u1;
+            let tfMat = pick(topFrame);
+            const tfBase = parseBlockString(tfMat).name;
+            if (tfBase.endsWith('_stairs')) {
+                tfMat = withState(tfMat, { facing: OPPOSITE_SIDE[op.side], half: 'top' });
+            } else if (tfBase.endsWith('_slab')) {
+                tfMat = withState(tfMat, { type: 'bottom' });
+            }
             for (let u = fStart; u <= fEnd; u++) {
                 const [fx, fz] = wallCellForSide(op.side, u, 0, box);
-                set(fx, y1 + 1, fz, pick(topFrame));
+                if (y1 + 1 < wallTopY || get(fx, y1 + 1, fz) !== 'air') set(fx, y1 + 1, fz, tfMat);
             }
         }
 
         const recess = op.recess || 0;
         if (recess > 0) {
             const rMat = op.recess_material || op.frame || 'spruce_planks';
-            // Solid plinth/landing below elevated recessed opening
-            if (y0 > box.by) {
+            // Solid plinth/landing below elevated recessed DOORWAY only (never paint under windows!)
+            if (op.type === 'door' && y0 > box.by) {
                 for (let yy = box.by; yy < y0; yy++) {
                     for (let dOff = 0; dOff >= -recess; dOff--) {
                         for (let u = u0; u <= u1; u++) {
@@ -628,6 +888,16 @@ export function compileSpecToBlueprint(
                             set(px, yy, pz, pick(rMat));
                             protectedCells.add(key(px, yy, pz));
                         }
+                    }
+                }
+            } else if (op.type === 'window' && y0 > box.by) {
+                // 1-block interior sill directly beneath recessed glazing so panes are physically supported without painting an exterior plinth
+                const sillSupportMat = op.sill || tv?.wall_material || 'stone_bricks';
+                for (let dOff = -1; dOff >= -recess; dOff--) {
+                    for (let u = u0; u <= u1; u++) {
+                        const [px, pz] = wallCellForSide(op.side, u, dOff, box);
+                        set(px, y0 - 1, pz, pick(sillSupportMat));
+                        protectedCells.add(key(px, y0 - 1, pz));
                     }
                 }
             }
@@ -643,6 +913,10 @@ export function compileSpecToBlueprint(
                     const [bxCell, bzCell] = wallCellForSide(op.side, u, -recess, box);
                     protectedCells.add(key(bxCell, y, bzCell));
                     set(bxCell, y, bzCell, op.fill === 'air' ? 'air' : pick(rMat));
+                    if (op.type === 'door') {
+                        const [ix, iz] = wallCellForSide(op.side, u, -recess - 1, box);
+                        protectedCells.add(key(ix, y, iz));
+                    }
                 }
             }
             // Place centered door or window fill on the recessed back plane (-recess)
@@ -677,10 +951,13 @@ export function compileSpecToBlueprint(
                 const [ru0, ru1] = archRowSpan(u0, u1, y, y0, y1, op.arch);
                 for (let u = ru0; u <= ru1; u++) {
                     const [ox, oz] = wallCellForSide(op.side, u, 0, box);
+                    if (y >= wallTopY && get(ox, y, oz) === 'air') continue;
                     protectedCells.add(key(ox, y, oz));
                     if (op.type === 'door') {
                         const [cx, cz] = wallCellForSide(op.side, u, 1, box);
                         protectedCells.add(key(cx, y, cz));
+                        const [ix, iz] = wallCellForSide(op.side, u, -1, box);
+                        protectedCells.add(key(ix, y, iz));
                     }
                     if (op.type === 'door' && op.fill !== 'air' && parseBlockString(op.fill).name.includes('door')) {
                         if (y === y0) set(ox, y, oz, withState(pick(op.fill), { facing: op.side }));
@@ -693,12 +970,65 @@ export function compileSpecToBlueprint(
             }
         }
 
+        // Smart arch_trim: inverted stairs curving the tapered arch shoulders
+        if (op.arch_trim && (op.arch === 'pointed' || op.arch === 'rounded')) {
+            const trimSample = pick(op.arch_trim);
+            const trimBase = parseBlockString(trimSample).name;
+            if (trimBase.endsWith('_stairs')) {
+                const leftShoulderFacing = (op.side === 'south' || op.side === 'north') ? 'west' : 'north';
+                const rightShoulderFacing = (op.side === 'south' || op.side === 'north') ? 'east' : 'south';
+                for (let y = y0; y <= y1; y++) {
+                    const [ru0, ru1] = archRowSpan(u0, u1, y, y0, y1, op.arch);
+                    if (ru0 > u0 && ru0 - 1 >= u0) {
+                        const [sx, sz] = wallCellForSide(op.side, ru0 - 1, 0, box);
+                        set(sx, y, sz, withState(pick(op.arch_trim), { facing: leftShoulderFacing, half: 'top' }));
+                        protectedCells.add(key(sx, y, sz));
+                    }
+                    if (ru1 < u1 && ru1 + 1 <= u1) {
+                        const [sx, sz] = wallCellForSide(op.side, ru1 + 1, 0, box);
+                        set(sx, y, sz, withState(pick(op.arch_trim), { facing: rightShoulderFacing, half: 'top' }));
+                        protectedCells.add(key(sx, y, sz));
+                    }
+                }
+            }
+        }
+
+        // Exterior shutters (open vertical trapdoors flanking left & right window jambs)
+        if (op.type === 'window' && op.shutters) {
+            const leftShutterU = u0 - 1;
+            const rightShutterU = u1 + 1;
+            for (const su of [leftShutterU, rightShutterU]) {
+                if (su < 0 || su >= sideLen) continue;
+                const [sx, sz] = wallCellForSide(op.side, su, 1, box);
+                const [bx, bz] = wallCellForSide(op.side, su, 0, box);
+                for (let y = y0; y <= y1; y++) {
+                    if (y >= wallTopY && get(bx, y, bz) === 'air') continue;
+                    if (protectedCells.has(key(sx, y, sz)) || get(sx, y, sz) !== 'air') continue;
+                    let shBlk = pick(op.shutters);
+                    if (parseBlockString(shBlk).name.endsWith('_trapdoor')) {
+                        shBlk = withState(shBlk, { facing: op.side, open: 'true', half: 'bottom' });
+                    }
+                    set(sx, y, sz, shBlk);
+                    protectedCells.add(key(sx, y, sz));
+                }
+            }
+        }
+
         // Exterior sill / planter / step / multi-step staircase approach
         for (let u = u0; u <= u1; u++) {
             if (op.sill && y0 - 1 >= box.by) {
                 const [sx, sz] = wallCellForSide(op.side, u, 0, box);
-                set(sx, y0 - 1, sz, pick(op.sill));
-                protectedCells.add(key(sx, y0 - 1, sz));
+                if (y0 - 1 < wallTopY || get(sx, y0 - 1, sz) !== 'air') {
+                    let sillBlk = pick(op.sill);
+                    const sillBase = parseBlockString(sillBlk).name;
+                    if (sillBase.endsWith('_stairs')) {
+                        sillBlk = withState(sillBlk, { facing: OPPOSITE_SIDE[op.side], half: 'top' });
+                    } else if (sillBase.endsWith('_slab')) {
+                        sillBlk = withState(sillBlk, { type: 'top' });
+                    }
+                    set(sx, y0 - 1, sz, sillBlk);
+                    protectedCells.add(key(sx, y0 - 1, sz));
+                }
             }
             if (op.planter) {
                 const [px, pz] = wallCellForSide(op.side, u, 1, box);
@@ -788,6 +1118,238 @@ export function compileSpecToBlueprint(
             }
             set(cx, aw.y, cz, blk);
             protectedCells.add(key(cx, aw.y, cz));
+        }
+    }
+
+    // 6. Structured Interior (partitions, staircases, ladders, furnishings)
+    const interior = spec.interior || {};
+    const hasSolidFloor = (x, y, z) => {
+        if (y < 0) return true;
+        const b = get(x, y, z);
+        if (!b || b === 'air') return false;
+        const base = parseBlockString(b).name;
+        return !base.includes('torch') && !base.endsWith('_carpet') && !(base.includes('lantern') && b.includes('hanging=true'));
+    };
+
+    // 6a. Partitions & interior doors
+    for (const part of interior.partitions || []) {
+        const dx = Math.sign(part.x2 - part.x1);
+        const dz = Math.sign(part.z2 - part.z1);
+        const steps = Math.max(Math.abs(part.x2 - part.x1), Math.abs(part.z2 - part.z1));
+        const doorFacing = Math.abs(part.x2 - part.x1) >= Math.abs(part.z2 - part.z1) ? 'south' : 'east';
+        const perpX = Math.abs(part.x2 - part.x1) >= Math.abs(part.z2 - part.z1) ? 0 : 1;
+        const perpZ = perpX === 0 ? 1 : 0;
+
+        for (let i = 0; i <= steps; i++) {
+            const px = part.x1 + i * dx;
+            const pz = part.z1 + i * dz;
+            const inDoorSpan = part.door && i >= part.door.offset && i < part.door.offset + part.door.width;
+            for (let y = part.y_from; y <= part.y_to; y++) {
+                if (inDoorSpan && y < part.y_from + part.door.height) {
+                    const dFill = part.door.fill;
+                    if (dFill === 'air') {
+                        set(px, y, pz, 'air');
+                    } else if (parseBlockString(dFill).name.includes('door')) {
+                        if (y === part.y_from) set(px, y, pz, withState(pick(dFill), { facing: doorFacing }));
+                        else if (y === part.y_from + 1) set(px, y, pz, withState(pick(dFill), { facing: doorFacing, half: 'upper' }));
+                        else set(px, y, pz, 'air');
+                    } else {
+                        set(px, y, pz, pick(dFill));
+                    }
+                    protectedCells.add(key(px, y, pz));
+                    protectedCells.add(key(px + perpX, y, pz + perpZ));
+                    protectedCells.add(key(px - perpX, y, pz - perpZ));
+                } else if (!protectedCells.has(key(px, y, pz))) {
+                    set(px, y, pz, pick(part.material));
+                }
+            }
+        }
+    }
+
+    // 6b. Interior staircases (with headroom & upper-floor stairwell cutouts)
+    for (const st of interior.staircases || []) {
+        const rise = Math.max(1, st.y_to - st.y_from);
+        const stepDx = st.facing === 'east' ? 1 : st.facing === 'west' ? -1 : 0;
+        const stepDz = st.facing === 'south' ? 1 : st.facing === 'north' ? -1 : 0;
+        const wDx = stepDz !== 0 ? 1 : 0;
+        const wDz = stepDx !== 0 ? 1 : 0;
+        for (let s = 0; s < rise; s++) {
+            const stairY = st.y_from + s;
+            for (let wOff = 0; wOff < st.width; wOff++) {
+                const sx = st.x + s * stepDx + wOff * wDx;
+                const sz = st.z + s * stepDz + wOff * wDz;
+                for (let yy = st.y_from; yy < stairY; yy++) {
+                    if (!protectedCells.has(key(sx, yy, sz)) && hasSolidFloor(sx, yy - 1, sz)) {
+                        set(sx, yy, sz, pick(st.base_material));
+                    }
+                }
+                if (!protectedCells.has(key(sx, stairY, sz)) && hasSolidFloor(sx, stairY - 1, sz)) {
+                    let stairBlk = pick(st.material);
+                    if (parseBlockString(stairBlk).name.endsWith('_stairs')) {
+                        stairBlk = withState(stairBlk, { facing: st.facing, half: 'bottom' });
+                    }
+                    set(sx, stairY, sz, stairBlk);
+                    protectedCells.add(key(sx, stairY, sz));
+                }
+                if (st.cut_ceiling !== false) {
+                    for (let hy = stairY + 1; hy <= stairY + 3; hy++) {
+                        set(sx, hy, sz, 'air');
+                        protectedCells.add(key(sx, hy, sz));
+                    }
+                }
+            }
+            if (st.railing && s > 0) {
+                const rx = st.x + s * stepDx + st.width * wDx;
+                const rz = st.z + s * stepDz + st.width * wDz;
+                if (!protectedCells.has(key(rx, stairY + 1, rz)) && hasSolidFloor(rx, stairY, rz)) {
+                    set(rx, stairY + 1, rz, pick(st.railing));
+                }
+            }
+        }
+        // Clear landing headroom directly at top step exit
+        for (let wOff = 0; wOff < st.width; wOff++) {
+            const lx = st.x + rise * stepDx + wOff * wDx;
+            const lz = st.z + rise * stepDz + wOff * wDz;
+            if (st.cut_ceiling !== false) {
+                for (let hy = st.y_to; hy <= st.y_to + 2; hy++) {
+                    set(lx, hy, lz, 'air');
+                    protectedCells.add(key(lx, hy, lz));
+                }
+            }
+        }
+    }
+
+    // 6c. Interior ladders (tower access with solid backing & ceiling pass-through)
+    for (const lad of interior.ladders || []) {
+        const backDir = OPPOSITE_SIDE[lad.facing] || 'north';
+        const bDx = backDir === 'east' ? 1 : backDir === 'west' ? -1 : 0;
+        const bDz = backDir === 'south' ? 1 : backDir === 'north' ? -1 : 0;
+        for (let y = lad.y_from; y <= lad.y_to; y++) {
+            const bx = lad.x + bDx;
+            const bz = lad.z + bDz;
+            if (get(bx, y, bz) === 'air') {
+                set(bx, y, bz, pick(lad.backing_material || 'stone_bricks'));
+            }
+            if (lad.cut_ceiling !== false || get(lad.x, y, lad.z) === 'air') {
+                set(lad.x, y, lad.z, withState('ladder', { facing: lad.facing }));
+                protectedCells.add(key(lad.x, y, lad.z));
+            }
+        }
+    }
+
+    // 6d. Interior furnishings (grouped furniture clusters, always floor-supported & door-safe)
+    const woodPrefixFromMat = (mat) => {
+        const b = parseBlockString(mat).name;
+        for (const w of ['dark_oak', 'spruce', 'birch', 'jungle', 'acacia', 'mangrove', 'cherry', 'bamboo', 'crimson', 'warped', 'oak']) {
+            if (b.startsWith(w + '_')) return w;
+        }
+        return 'spruce';
+    };
+    const safePlaceInterior = (x, y, z, blk) => {
+        if (protectedCells.has(key(x, y, z))) return false;
+        if (!hasSolidFloor(x, y - 1, z)) return false;
+        set(x, y, z, blk);
+        return true;
+    };
+
+    for (const f of interior.furnishings || []) {
+        const wood = woodPrefixFromMat(f.material);
+        const opp = OPPOSITE_SIDE[f.facing] || 'north';
+        if (f.kind === 'rug') {
+            const rugBlk = f.accent || 'red_carpet';
+            for (let dz = 0; dz < f.depth; dz++) {
+                for (let dx = 0; dx < f.width; dx++) {
+                    const rx = f.x + dx, rz = f.z + dz;
+                    if (!protectedCells.has(key(rx, f.y, rz)) && get(rx, f.y, rz) === 'air' && hasSolidFloor(rx, f.y - 1, rz)) {
+                        set(rx, f.y, rz, pick(rugBlk));
+                    }
+                }
+            }
+        } else if (f.kind === 'table') {
+            const legBlk = `${wood}_fence`;
+            const topBlk = withState(f.accent && parseBlockString(f.accent).name.endsWith('_slab') ? f.accent : `${wood}_slab`, { type: 'top' });
+            for (let dz = 0; dz < f.depth; dz++) {
+                for (let dx = 0; dx < f.width; dx++) {
+                    const tx = f.x + dx, tz = f.z + dz;
+                    const isCorner = (dx === 0 || dx === f.width - 1) && (dz === 0 || dz === f.depth - 1);
+                    if (isCorner || (f.width <= 2 && f.depth <= 2)) {
+                        safePlaceInterior(tx, f.y, tz, legBlk);
+                    }
+                    if (!protectedCells.has(key(tx, f.y + 1, tz)) && hasSolidFloor(tx, f.y - 1, tz)) {
+                        set(tx, f.y + 1, tz, topBlk);
+                    }
+                }
+            }
+        } else if (f.kind === 'bookshelf_wall') {
+            for (let dy = 0; dy < f.height; dy++) {
+                for (let dz = 0; dz < f.depth; dz++) {
+                    for (let dx = 0; dx < f.width; dx++) {
+                        safePlaceInterior(f.x + dx, f.y + dy, f.z + dz, 'bookshelf');
+                    }
+                }
+            }
+        } else if (f.kind === 'storage_rack') {
+            for (let dy = 0; dy < Math.min(2, f.height); dy++) {
+                for (let dz = 0; dz < f.depth; dz++) {
+                    for (let dx = 0; dx < f.width; dx++) {
+                        const blk = ((dx + dz + dy) % 2 === 0) ? 'barrel' : withState('chest', { facing: f.facing });
+                        safePlaceInterior(f.x + dx, f.y + dy, f.z + dz, blk);
+                    }
+                }
+            }
+        } else if (f.kind === 'workbench_nook') {
+            const stations = ['crafting_table', withState('furnace', { facing: f.facing }), 'barrel', 'anvil'];
+            let idx = 0;
+            for (let dz = 0; dz < f.depth; dz++) {
+                for (let dx = 0; dx < f.width; dx++) {
+                    safePlaceInterior(f.x + dx, f.y, f.z + dz, stations[idx % stations.length]);
+                    idx++;
+                }
+            }
+        } else if (f.kind === 'hearth') {
+            const stoneMat = f.material || 'stone_bricks';
+            const midX = Math.floor(f.width / 2);
+            for (let dy = 0; dy < Math.max(2, f.height); dy++) {
+                for (let dx = 0; dx < f.width; dx++) {
+                    const hx = f.x + dx, hz = f.z;
+                    if (dy === 0 && dx === midX) {
+                        safePlaceInterior(hx, f.y + dy, hz, withState('furnace', { facing: f.facing }));
+                    } else if (dy === 1) {
+                        const mantel = withState('stone_brick_stairs', { facing: opp, half: 'top' });
+                        safePlaceInterior(hx, f.y + dy, hz, mantel);
+                    } else {
+                        safePlaceInterior(hx, f.y + dy, hz, pick(stoneMat));
+                    }
+                }
+            }
+        } else if (f.kind === 'bed') {
+            // Hand-build-safe slab + wool bed (no multi-block bed item placement bugs)
+            const blanket = f.accent || 'red_wool';
+            const frame = withState(`${wood}_slab`, { type: 'bottom' });
+            const stepDx = opp === 'east' ? 1 : opp === 'west' ? -1 : 0;
+            const stepDz = opp === 'south' ? 1 : opp === 'north' ? -1 : 0;
+            safePlaceInterior(f.x, f.y, f.z, frame);
+            safePlaceInterior(f.x + stepDx, f.y, f.z + stepDz, 'white_wool');
+            safePlaceInterior(f.x + stepDx * 2, f.y, f.z + stepDz * 2, pick(blanket));
+        } else if (f.kind === 'chandelier') {
+            // Find solid ceiling above (x, y, z) within 1..6 blocks so hanging lantern is 100% supported
+            let ceilingY = null;
+            for (let cy = f.y + 1; cy <= f.y + 6; cy++) {
+                if (hasSolidFloor(f.x, cy, f.z)) {
+                    ceilingY = cy;
+                    break;
+                }
+            }
+            if (ceilingY !== null && ceilingY >= f.y + 1) {
+                for (let cy = ceilingY - 1; cy > f.y; cy--) {
+                    if (!protectedCells.has(key(f.x, cy, f.z))) {
+                        set(f.x, cy, f.z, 'chain');
+                    }
+                }
+                if (!protectedCells.has(key(f.x, f.y, f.z))) {
+                    set(f.x, f.y, f.z, withState('lantern', { hanging: 'true' }));
+                }
+            }
         }
     }
 

@@ -179,8 +179,13 @@ function drawElevationCell(ctx, cell, texMap, px, py, tile, viewDir, shade) {
 
 /**
  * Render an orthographic elevation ('front' | 'back' | 'left' | 'right').
+ * Optional `showCoords` draws Spec-space X/Y ruler ticks along margins for Grader alignment.
  */
-export async function renderElevation(blueprint, view = 'front', { tileSize = 24, pad = 24 } = {}) {
+export async function renderElevation(
+    blueprint,
+    view = 'front',
+    { tileSize = 24, pad = 24, showCoords = false, originOffsetX = 0 } = {}
+) {
     const texMap = await preloadBlueprintTextures(blueprint);
     const levels = blueprint.levels;
     const H_Y = levels.length;
@@ -190,8 +195,10 @@ export async function renderElevation(blueprint, view = 'front', { tileSize = 24
     const uMax = (view === 'front' || view === 'back') ? W : D;
     const depthMax = (view === 'front' || view === 'back') ? D : W;
 
-    const canvasW = uMax * tileSize + pad * 2;
-    const canvasH = H_Y * tileSize + pad * 2 + tileSize; // +1 tile grass floor
+    const padLeft = showCoords ? Math.max(pad, 30) : pad;
+    const padBottom = showCoords ? Math.max(pad, 26) : pad;
+    const canvasW = uMax * tileSize + padLeft + pad;
+    const canvasH = H_Y * tileSize + pad + padBottom + tileSize; // +1 tile grass floor
     const canvas = createCanvas(canvasW, canvasH);
     const ctx = canvas.getContext('2d');
 
@@ -221,7 +228,7 @@ export async function renderElevation(blueprint, view = 'front', { tileSize = 24
     for (let y = 0; y < H_Y; y++) {
         const py = pad + (H_Y - 1 - y) * tileSize;
         for (let u = 0; u < uMax; u++) {
-            const px = pad + u * tileSize;
+            const px = padLeft + u * tileSize;
 
             // Find hit depth layers (collect from deepest solid up to frontmost d=0)
             const hits = [];
@@ -264,6 +271,43 @@ export async function renderElevation(blueprint, view = 'front', { tileSize = 24
                 drawElevationCell(ctx, cell, texMap, px, py, tileSize, view, shade);
             }
         }
+    }
+
+    if (showCoords) {
+        ctx.save();
+        ctx.font = 'bold 11px monospace';
+        const step = uMax > 22 ? 2 : 1;
+        // X coordinate labels along bottom grass strip (in Spec coordinate space!)
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        for (let u = 0; u < uMax; u++) {
+            const specX = originOffsetX + u;
+            if (u > 0 && u < uMax - 1 && Math.abs(specX) % step !== 0) continue;
+            const cx = padLeft + u * tileSize + tileSize / 2;
+            ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
+            ctx.beginPath();
+            ctx.moveTo(cx, groundY);
+            ctx.lineTo(cx, groundY + 5);
+            ctx.stroke();
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(String(specX), cx, groundY + 7);
+        }
+        // Y coordinate labels along left margin
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        const yStep = H_Y > 18 ? 2 : 1;
+        for (let y = 0; y < H_Y; y++) {
+            if (y > 0 && y < H_Y - 1 && y % yStep !== 0) continue;
+            const cy = pad + (H_Y - 1 - y) * tileSize + tileSize / 2;
+            ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
+            ctx.beginPath();
+            ctx.moveTo(padLeft - 5, cy);
+            ctx.lineTo(padLeft, cy);
+            ctx.stroke();
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(`y${y}`, padLeft - 7, cy);
+        }
+        ctx.restore();
     }
 
     return canvas;
@@ -315,47 +359,18 @@ function drawTexturedQuad(ctx, texCanvas, pts, shade = 1.0) {
     ctx.restore();
 }
 
-/**
- * Render an isometric 3D view looking from South-East (+X, +Z) toward (-X, -Z),
- * so the South front facade faces bottom-left and the East side faces bottom-right.
- */
-export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
+async function renderProjected3D(blueprint, { tileW = 18, pad = 28, groundPad = 1, rawProj, canvasDims }) {
     const texMap = await preloadBlueprintTextures(blueprint);
     const levels = blueprint.levels;
     const H_Y = levels.length;
     const D = levels[0].placement.length;
     const W = levels[0].placement[0].length;
 
-    const hw = tileW;
-    const hh = tileW * 0.5;
-    const vh = tileW * 1.05;
-
-    // Project (x, y, z) where +x goes up-right, +z goes down-right?
-    // To put Front (+z) on bottom-left and East (+x) on bottom-right:
-    // screenX = (x - z) * hw  -> Wait: +x right, +z left => East (+x) on right, Front (+z) on left!
-    // Let's check: Front face (z=D-1) spans x=0..W-1 -> moves from bottom-left toward bottom-right?
-    // Wait: if screenX = (x + z)? No: standard iso:
-    // +x goes down-right: (+hw, +hh)
-    // +z goes down-left:  (-hw, +hh)
-    // Then South (z=D-1, facing +z) is the bottom-left edge, East (x=W-1, facing +x) is the bottom-right edge!
-    // Verify: corner (0,0) is top; (W-1, 0) is right; (0, D-1) is left; (W-1, D-1) is bottom-center!
-    // South wall (z=D-1, x=0..W-1) goes from left to bottom-center (bottom-left facade)!
-    // East wall (x=W-1, z=0..D-1) goes from right to bottom-center (bottom-right side)!
-    const minSX = -(D) * hw;
-    const maxSX = (W) * hw;
-    const minSY = -H_Y * vh - hh;
-    const maxSY = (W + D) * hh + vh;
-
-    const pad = 28;
-    const canvasW = Math.ceil(maxSX - minSX + pad * 2);
-    const canvasH = Math.ceil(maxSY - minSY + pad * 2);
-    const ox = -minSX + pad;
-    const oy = -minSY + pad;
-
-    const proj = (x, y, z) => [
-        ox + (x - z) * hw,
-        oy + (x + z) * hh - y * vh,
-    ];
+    const { canvasW, canvasH, ox, oy } = canvasDims(W, D, H_Y, tileW, pad);
+    const proj = (x, y, z) => {
+        const [rx, ry] = rawProj(x, y, z, tileW);
+        return [ox + rx, oy + ry];
+    };
 
     const canvas = createCanvas(canvasW, canvasH);
     const ctx = canvas.getContext('2d');
@@ -365,8 +380,12 @@ export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, canvasW, canvasH);
 
-    // Subtle ground diamond footprint
-    const gPts = [proj(-1, 0, -1), proj(W + 1, 0, -1), proj(W + 1, 0, D + 1), proj(-1, 0, D + 1)];
+    const gPts = [
+        proj(-groundPad, 0, -groundPad),
+        proj(W + groundPad, 0, -groundPad),
+        proj(W + groundPad, 0, D + groundPad),
+        proj(-groundPad, 0, D + groundPad),
+    ];
     ctx.beginPath();
     ctx.moveTo(gPts[0][0], gPts[0][1]);
     for (let i = 1; i < 4; i++) ctx.lineTo(gPts[i][0], gPts[i][1]);
@@ -374,12 +393,10 @@ export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
     ctx.fillStyle = '#73ab52';
     ctx.fill();
 
-    // Painter's order: back-to-front (x+z ascending), bottom-to-top (y ascending)
+    // Painter's order: back-to-front (z ascending, x ascending), bottom-to-top (y ascending)
     for (let y = 0; y < H_Y; y++) {
-        for (let s = 0; s <= (W - 1) + (D - 1); s++) {
+        for (let z = 0; z < D; z++) {
             for (let x = 0; x < W; x++) {
-                const z = s - x;
-                if (z < 0 || z >= D) continue;
                 const cell = levels[y].placement[z]?.[x];
                 if (!cell || cell === 'air') continue;
                 const { name } = parseBlockString(cell);
@@ -408,7 +425,6 @@ export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
                 ctx.save();
                 ctx.globalAlpha = alpha;
 
-                // Top face (visible if block above is air or non-opaque)
                 const above = levels[y + 1]?.placement[z]?.[x] || 'air';
                 if (above === 'air' || isSemiTransparent(parseBlockString(above).name) || isHalf) {
                     drawTexturedQuad(ctx, tex, [
@@ -419,7 +435,6 @@ export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
                     ], 1.0);
                 }
 
-                // South/front face (+z)
                 const southNbr = levels[y]?.placement[z + 1]?.[x] || 'air';
                 if (southNbr === 'air' || isSemiTransparent(parseBlockString(southNbr).name) || isHalf) {
                     drawTexturedQuad(ctx, tex, [
@@ -427,10 +442,9 @@ export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
                         proj(x + 1, y1, z + 1),
                         proj(x + 1, y0, z + 1),
                         proj(x, y0, z + 1),
-                    ], 0.85);
+                    ], 0.86);
                 }
 
-                // East/right face (+x)
                 const eastNbr = levels[y]?.placement[z]?.[x + 1] || 'air';
                 if (eastNbr === 'air' || isSemiTransparent(parseBlockString(eastNbr).name) || isHalf) {
                     drawTexturedQuad(ctx, tex, [
@@ -450,48 +464,253 @@ export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
 }
 
 /**
- * Render all views and a 4-panel comparison strip:
- * [Reference Photo] | [Rendered Front] | [Rendered Isometric] | [Rendered Back]
+ * Render an isometric 3D view looking from South-East (+X, +Z) toward (-X, -Z),
+ * so the South front facade faces bottom-left and the East side faces bottom-right.
  */
-export async function renderBlueprintSuite(blueprint, refImageBufferOrPath, outDir, prefix = 'render_r1') {
-    fs.mkdirSync(outDir, { recursive: true });
-    const [front, back, left, right, iso, refImg] = await Promise.all([
-        renderElevation(blueprint, 'front'),
-        renderElevation(blueprint, 'back'),
-        renderElevation(blueprint, 'left'),
-        renderElevation(blueprint, 'right'),
-        renderIsometric(blueprint),
-        loadImage(refImageBufferOrPath),
-    ]);
+export async function renderIsometric(blueprint, { tileW = 18 } = {}) {
+    return renderProjected3D(blueprint, {
+        tileW,
+        pad: 28,
+        groundPad: 1,
+        rawProj: (x, y, z, tw) => [(x - z) * tw, (x + z) * (tw * 0.5) - y * (tw * 1.05)],
+        canvasDims: (W, D, H_Y, tw, pad) => {
+            const hh = tw * 0.5;
+            const vh = tw * 1.05;
+            const minSX = -D * tw;
+            const maxSX = W * tw;
+            const minSY = -H_Y * vh - hh;
+            const maxSY = (W + D) * hh + vh;
+            return {
+                canvasW: Math.ceil(maxSX - minSX + pad * 2),
+                canvasH: Math.ceil(maxSY - minSY + pad * 2),
+                ox: -minSX + pad,
+                oy: -minSY + pad,
+            };
+        },
+    });
+}
 
-    const paths = {
-        front: `${outDir}/${prefix}_front.png`,
-        back: `${outDir}/${prefix}_back.png`,
-        left: `${outDir}/${prefix}_left.png`,
-        right: `${outDir}/${prefix}_right.png`,
-        iso: `${outDir}/${prefix}_iso.png`,
-        compare: `${outDir}/compare_${prefix.replace(/^render_/, '')}.png`,
-    };
-
-    fs.writeFileSync(paths.front, front.toBuffer('image/png'));
-    fs.writeFileSync(paths.back, back.toBuffer('image/png'));
-    fs.writeFileSync(paths.left, left.toBuffer('image/png'));
-    fs.writeFileSync(paths.right, right.toBuffer('image/png'));
-    fs.writeFileSync(paths.iso, iso.toBuffer('image/png'));
-
-    // Build 4-panel comparison strip
-    const panels = [
-        { label: 'REFERENCE PHOTO', img: refImg },
-        { label: 'MINECRAFT FRONT (SOUTH)', img: front },
-        { label: 'MINECRAFT 3D ISO', img: iso },
-        { label: 'MINECRAFT BACK (NORTH)', img: back },
+/**
+ * Render a front-elevated (~23° pitch, ~8° East azimuth) 3D view matching typical
+ * elevated-front Minecraft screenshots, exposing roof depth, rear parapet turns,
+ * and open grass behind shallow wings.
+ */
+export async function renderFrontElevated(blueprint, { tileW = 18 } = {}) {
+    const rawProj = (x, y, z, tw) => [
+        x * tw - z * (tw * 0.14),
+        x * (tw * 0.06) + z * (tw * 0.42) - y * (tw * 0.92),
     ];
-    const panelW = 440;
-    const panelH = 400;
-    const headerH = 32;
-    const gap = 12;
-    const compW = panels.length * panelW + (panels.length + 1) * gap;
-    const compH = panelH + headerH + gap * 2;
+    return renderProjected3D(blueprint, {
+        tileW,
+        pad: 24,
+        groundPad: 2,
+        rawProj,
+        canvasDims: (W, D, H_Y, tw, pad) => {
+            const pts = [];
+            for (const x of [0, W]) {
+                for (const y of [0, H_Y]) {
+                    for (const z of [0, D]) pts.push(rawProj(x, y, z, tw));
+                }
+            }
+            for (const x of [-2, W + 2]) {
+                for (const z of [-2, D + 2]) pts.push(rawProj(x, 0, z, tw));
+            }
+            const xs = pts.map((p) => p[0]);
+            const ys = pts.map((p) => p[1]);
+            const minX = Math.min(...xs);
+            const maxX = Math.max(...xs);
+            const minY = Math.min(...ys);
+            const maxY = Math.max(...ys);
+            return {
+                canvasW: Math.ceil(maxX - minX + pad * 2),
+                canvasH: Math.ceil(maxY - minY + pad * 2),
+                ox: -minX + pad,
+                oy: -minY + pad,
+            };
+        },
+    });
+}
+
+/**
+ * Render a top-down (bird's-eye) footprint view showing exact 2D shape (L/U/T/towers),
+ * height-shaded roof decks, and Spec X/Z coordinate rulers.
+ */
+export async function renderTopDown(
+    blueprint,
+    { tileSize = 18, pad = 24, showCoords = true, originOffsetX = 0, originOffsetZ = 0 } = {}
+) {
+    const texMap = await preloadBlueprintTextures(blueprint);
+    const levels = blueprint.levels;
+    const H_Y = levels.length;
+    const D = levels[0].placement.length;
+    const W = levels[0].placement[0].length;
+
+    const padLeft = showCoords ? Math.max(pad, 30) : pad;
+    const padBottom = showCoords ? Math.max(pad, 26) : pad;
+    const canvasW = W * tileSize + padLeft + pad;
+    const canvasH = D * tileSize + pad + padBottom;
+    const canvas = createCanvas(canvasW, canvasH);
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#6da34d';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    for (let z = 0; z < D; z++) {
+        const py = pad + z * tileSize;
+        for (let x = 0; x < W; x++) {
+            const px = padLeft + x * tileSize;
+            let topCell = 'air';
+            let topY = -1;
+            for (let y = H_Y - 1; y >= 0; y--) {
+                const c = levels[y].placement[z]?.[x];
+                if (c && c !== 'air') {
+                    topCell = c;
+                    topY = y;
+                    break;
+                }
+            }
+            if (topCell === 'air') {
+                ctx.fillStyle = ((x + z) % 2 === 0) ? '#6da34d' : '#679c49';
+                ctx.fillRect(px, py, tileSize, tileSize);
+                continue;
+            }
+            const { name } = parseBlockString(topCell);
+            const tex = texMap.get(name);
+            const shade = Math.min(1.0, 0.72 + 0.28 * (topY / Math.max(1, H_Y - 1)));
+            if (tex) {
+                drawShadedTexture(ctx, tex, px, py, tileSize, tileSize, shade);
+            } else {
+                ctx.fillStyle = '#8b8f94';
+                ctx.fillRect(px, py, tileSize, tileSize);
+            }
+            ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+            ctx.lineWidth = 0.6;
+            ctx.strokeRect(px, py, tileSize, tileSize);
+        }
+    }
+
+    if (showCoords) {
+        ctx.save();
+        ctx.font = 'bold 11px monospace';
+        const stepX = W > 22 ? 2 : 1;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        for (let x = 0; x < W; x++) {
+            const specX = originOffsetX + x;
+            if (x > 0 && x < W - 1 && Math.abs(specX) % stepX !== 0) continue;
+            const cx = padLeft + x * tileSize + tileSize / 2;
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(String(specX), cx, pad + D * tileSize + 6);
+        }
+        const stepZ = D > 18 ? 2 : 1;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        for (let z = 0; z < D; z++) {
+            const specZ = originOffsetZ + z;
+            if (z > 0 && z < D - 1 && Math.abs(specZ) % stepZ !== 0) continue;
+            const cy = pad + z * tileSize + tileSize / 2;
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(`z${specZ}`, padLeft - 6, cy);
+        }
+        ctx.restore();
+    }
+
+    return canvas;
+}
+
+/**
+ * Render up to 2 interior floor-plan cutaway slices (at floorLevel + 1)
+ * so the Grader can directly inspect rooms, partitions, stairs, and furnishings.
+ */
+export async function renderFloorPlan(
+    blueprint,
+    { floorLevels = [0], tileSize = 16, pad = 20, originOffsetX = 0, originOffsetZ = 0 } = {}
+) {
+    const texMap = await preloadBlueprintTextures(blueprint);
+    const levels = blueprint.levels;
+    const H_Y = levels.length;
+    const D = levels[0].placement.length;
+    const W = levels[0].placement[0].length;
+
+    const slices = (Array.isArray(floorLevels) && floorLevels.length > 0 ? floorLevels : [0])
+        .filter((fy) => fy >= 0 && fy + 1 < H_Y)
+        .slice(0, 2);
+    if (slices.length === 0) slices.push(0);
+
+    const labelH = 22;
+    const gap = 16;
+    const sliceW = W * tileSize;
+    const sliceH = D * tileSize;
+    const canvasW = pad * 2 + slices.length * sliceW + (slices.length - 1) * gap;
+    const canvasH = pad * 2 + labelH + sliceH;
+    const canvas = createCanvas(canvasW, canvasH);
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#1a1d24';
+    ctx.fillRect(0, 0, canvasW, canvasH);
+
+    slices.forEach((fy, idx) => {
+        const ox = pad + idx * (sliceW + gap);
+        const oy = pad + labelH;
+        const sliceY = Math.min(H_Y - 1, fy + 1);
+        const upperY = Math.min(H_Y - 1, fy + 2);
+
+        ctx.fillStyle = '#e2e8f0';
+        ctx.font = 'bold 12px monospace';
+        ctx.fillText(`FLOOR ${idx + 1} (y=${sliceY})`, ox, pad + 15);
+
+        for (let z = 0; z < D; z++) {
+            const py = oy + z * tileSize;
+            for (let x = 0; x < W; x++) {
+                const px = ox + x * tileSize;
+                const floorCell = levels[fy]?.placement[z]?.[x] || 'air';
+                const objCell = levels[sliceY]?.placement[z]?.[x] || 'air';
+                const hiCell = levels[upperY]?.placement[z]?.[x] || 'air';
+
+                if (floorCell !== 'air') {
+                    const fTex = texMap.get(parseBlockString(floorCell).name);
+                    if (fTex) drawShadedTexture(ctx, fTex, px, py, tileSize, tileSize, 0.72);
+                } else {
+                    ctx.fillStyle = '#242933';
+                    ctx.fillRect(px, py, tileSize, tileSize);
+                }
+
+                const drawCell = objCell !== 'air'
+                    ? objCell
+                    : ((hiCell !== 'air' && !hiCell.includes('planks') && !hiCell.includes('stone_bricks')) ? hiCell : 'air');
+                if (drawCell !== 'air') {
+                    const base = parseBlockString(drawCell).name;
+                    const tex = texMap.get(base);
+                    if (tex) {
+                        drawShadedTexture(ctx, tex, px, py, tileSize, tileSize, 1.0);
+                    } else {
+                        ctx.fillStyle = '#d97706';
+                        ctx.fillRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+                    }
+                    if (base.includes('door')) {
+                        ctx.strokeStyle = '#fbbf24';
+                        ctx.lineWidth = 1.5;
+                        ctx.strokeRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+                    } else if (base.endsWith('_stairs') || base === 'ladder') {
+                        ctx.strokeStyle = '#38bdf8';
+                        ctx.lineWidth = 1.5;
+                        ctx.strokeRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+                    }
+                }
+                ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+                ctx.lineWidth = 0.5;
+                ctx.strokeRect(px, py, tileSize, tileSize);
+            }
+        }
+    });
+
+    return canvas;
+}
+
+function composePanelGrid(panels, { cols = 3, panelW = 420, panelH = 340, headerH = 30, gap = 12 } = {}) {
+    const rows = Math.ceil(panels.length / cols);
+    const compW = cols * panelW + (cols + 1) * gap;
+    const compH = rows * (panelH + headerH) + (rows + 1) * gap;
     const comp = createCanvas(compW, compH);
     const ctx = comp.getContext('2d');
 
@@ -499,13 +718,15 @@ export async function renderBlueprintSuite(blueprint, refImageBufferOrPath, outD
     ctx.fillRect(0, 0, compW, compH);
 
     panels.forEach((p, idx) => {
-        const px = gap + idx * (panelW + gap);
-        const py = gap;
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const px = gap + col * (panelW + gap);
+        const py = gap + row * (panelH + headerH + gap);
         ctx.fillStyle = '#2d313a';
         ctx.fillRect(px, py, panelW, headerH);
         ctx.fillStyle = '#f1f5f9';
-        ctx.font = 'bold 14px sans-serif';
-        ctx.fillText(p.label, px + 10, py + 21);
+        ctx.font = 'bold 13px sans-serif';
+        ctx.fillText(p.label, px + 10, py + 20);
 
         ctx.fillStyle = '#111317';
         ctx.fillRect(px, py + headerH, panelW, panelH);
@@ -517,6 +738,105 @@ export async function renderBlueprintSuite(blueprint, refImageBufferOrPath, outD
         const oy = py + headerH + Math.round((panelH - dh) / 2);
         ctx.drawImage(p.img, ox, oy, dw, dh);
     });
+
+    return comp;
+}
+
+/**
+ * Render 6-panel (2x3) greybox strip for Agent 1 Outline Gate:
+ * Row 1: [Reference Photo] | [Outline Front-Elevated (~23°)] | [Outline 3D Iso (45°)]
+ * Row 2: [Outline Top-Down] | [Outline Front (0° Ortho)] | [Upper Roofline Zoom (or Back)]
+ */
+export async function renderOutlineGateSuite(
+    blueprint,
+    refImageBufferOrPath,
+    outDir,
+    prefix = 'outline_v1',
+    { bounds = null, rooflineBuffer = null } = {}
+) {
+    fs.mkdirSync(outDir, { recursive: true });
+    const originOffsetX = Number.isFinite(bounds?.minX) ? bounds.minX : 0;
+    const originOffsetZ = Number.isFinite(bounds?.minZ) ? bounds.minZ : 0;
+    const [front, frontElev, iso, top, refImg, sixthImg] = await Promise.all([
+        renderElevation(blueprint, 'front', { showCoords: true, originOffsetX }),
+        renderFrontElevated(blueprint),
+        renderIsometric(blueprint),
+        renderTopDown(blueprint, { showCoords: true, originOffsetX, originOffsetZ }),
+        loadImage(refImageBufferOrPath),
+        rooflineBuffer ? loadImage(rooflineBuffer) : renderElevation(blueprint, 'back'),
+    ]);
+
+    const comparePath = `${outDir}/${prefix}.png`;
+    const sixthLabel = rooflineBuffer ? 'UPPER ROOFLINE ZOOM (Y=42..100%)' : 'OUTLINE BACK (NORTH)';
+    const comp = composePanelGrid([
+        { label: 'REFERENCE PHOTO', img: refImg },
+        { label: 'OUTLINE FRONT-ELEVATED (~23°)', img: frontElev },
+        { label: 'OUTLINE 3D ISO (45°)', img: iso },
+        { label: 'OUTLINE TOP-DOWN FOOTPRINT', img: top },
+        { label: 'OUTLINE FRONT (0° ORTHO)', img: front },
+        { label: sixthLabel, img: sixthImg },
+    ], { cols: 3, panelW: 400, panelH: 340, headerH: 28, gap: 10 });
+
+    fs.writeFileSync(comparePath, comp.toBuffer('image/png'));
+    return {
+        paths: { compare: comparePath },
+        compareBuffer: comp.toBuffer('image/jpeg', { quality: 0.9 }),
+    };
+}
+
+/**
+ * Render all views and a 6-panel (2x3) comparison composite:
+ * Row 1: [Reference Photo] | [Rendered Front] | [Rendered Isometric]
+ * Row 2: [Top-Down Footprint] | [Rendered Back] | [Interior Floor Plan]
+ */
+export async function renderBlueprintSuite(
+    blueprint,
+    refImageBufferOrPath,
+    outDir,
+    prefix = 'render_r1',
+    { bounds = null, showFrontCoords = true, floorLevels = [0] } = {}
+) {
+    fs.mkdirSync(outDir, { recursive: true });
+    const originOffsetX = Number.isFinite(bounds?.minX) ? bounds.minX : 0;
+    const originOffsetZ = Number.isFinite(bounds?.minZ) ? bounds.minZ : 0;
+    const [front, back, left, right, iso, top, floorplan, refImg] = await Promise.all([
+        renderElevation(blueprint, 'front', { showCoords: showFrontCoords, originOffsetX }),
+        renderElevation(blueprint, 'back'),
+        renderElevation(blueprint, 'left'),
+        renderElevation(blueprint, 'right'),
+        renderIsometric(blueprint),
+        renderTopDown(blueprint, { showCoords: showFrontCoords, originOffsetX, originOffsetZ }),
+        renderFloorPlan(blueprint, { floorLevels, originOffsetX, originOffsetZ }),
+        loadImage(refImageBufferOrPath),
+    ]);
+
+    const paths = {
+        front: `${outDir}/${prefix}_front.png`,
+        back: `${outDir}/${prefix}_back.png`,
+        left: `${outDir}/${prefix}_left.png`,
+        right: `${outDir}/${prefix}_right.png`,
+        iso: `${outDir}/${prefix}_iso.png`,
+        top: `${outDir}/${prefix}_top.png`,
+        floorplan: `${outDir}/${prefix}_floorplan.png`,
+        compare: `${outDir}/compare_${prefix.replace(/^render_/, '')}.png`,
+    };
+
+    fs.writeFileSync(paths.front, front.toBuffer('image/png'));
+    fs.writeFileSync(paths.back, back.toBuffer('image/png'));
+    fs.writeFileSync(paths.left, left.toBuffer('image/png'));
+    fs.writeFileSync(paths.right, right.toBuffer('image/png'));
+    fs.writeFileSync(paths.iso, iso.toBuffer('image/png'));
+    fs.writeFileSync(paths.top, top.toBuffer('image/png'));
+    fs.writeFileSync(paths.floorplan, floorplan.toBuffer('image/png'));
+
+    const comp = composePanelGrid([
+        { label: 'REFERENCE PHOTO', img: refImg },
+        { label: 'MINECRAFT FRONT (SOUTH)', img: front },
+        { label: 'MINECRAFT 3D ISO', img: iso },
+        { label: 'TOP-DOWN FOOTPRINT', img: top },
+        { label: 'MINECRAFT BACK (NORTH)', img: back },
+        { label: 'INTERIOR FLOOR PLAN', img: floorplan },
+    ], { cols: 3, panelW: 420, panelH: 340, headerH: 30, gap: 12 });
 
     const compareBuf = comp.toBuffer('image/png');
     fs.writeFileSync(paths.compare, compareBuf);

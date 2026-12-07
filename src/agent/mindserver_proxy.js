@@ -154,14 +154,14 @@ export function sendOutputToServer(agentName, message) {
     serverProxy.getSocket().emit('bot-output', agentName, message);
 }
 
-export function requestArchitectRun(payload, timeoutMs = 300000) {
+export function requestArchitectRun(payload, timeoutMs = 1800000) {
     return new Promise((resolve, reject) => {
         const socket = serverProxy.getSocket();
         if (!socket || !serverProxy.connected) {
             reject(new Error('Not connected to MindServer.'));
             return;
         }
-        const timer = setTimeout(() => reject(new Error('Architect job timed out.')), timeoutMs);
+        const timer = setTimeout(() => reject(new Error(`Architect job timed out after ${Math.round(timeoutMs / 60000)}m.`)), timeoutMs);
         socket.emit('run-architect', payload, (res) => {
             clearTimeout(timer);
             if (res?.success) resolve(res);

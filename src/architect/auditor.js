@@ -96,9 +96,16 @@ export function auditBlueprint(blueprint, { autoRepair = true } = {}) {
                         if (base.includes('door') && prevBase.includes('door')) continue;
                         if (isSolidSupport(prev[z][x])) {
                             seeds.add(`${x},${z}`);
-                        } else if (cell.includes('hanging=true') && next && isSolidSupport(next[z][x])) {
-                            // Hanging lanterns are supported from solid ceiling/fence above
-                            seeds.add(`${x},${z}`);
+                        } else if (cell.includes('hanging=true') || base === 'chain') {
+                            // Hanging lanterns and chains can be supported from a solid ceiling/fence above
+                            for (let ny = n + 1; ny < levels.length; ny++) {
+                                const above = levels[ny].placement[z][x];
+                                if (!above || above === 'air') break;
+                                const aboveBase = parseBlockString(above).name;
+                                if (aboveBase === 'chain') continue;
+                                if (isSolidSupport(above)) seeds.add(`${x},${z}`);
+                                break;
+                            }
                         }
                     }
                 }
@@ -177,14 +184,23 @@ export function auditFunctionalCoherence(spec, blueprint, schemaWarnings = [], b
     const W = dims.width || 0;
     const D = dims.depth || 0;
     const WH = dims.wall_height || 0;
+    const compoundOnly = Boolean(dims.compound_only);
     const volumes = spec?.volumes || [];
     const openings = spec?.openings || [];
     const props = spec?.props || [];
+    const interior = spec?.interior || {};
 
-    // 1. Surface schema stairs-to-door elevation auto-repairs so the critic knows why y_from shifted
+    // 1. Surface schema stairs-to-door elevation, duplicate volume & palette coherence warnings
     for (const w of schemaWarnings || []) {
-        if (typeof w === 'string' && (w.includes('buried behind') || w.includes('too short for'))) {
+        if (typeof w !== 'string') continue;
+        if (w.includes('buried behind') || w.includes('too short for')) {
             issues.push({ severity: 'WARNING', code: 'STAIRS_DOOR_ELEVATION', message: w });
+        } else if (w.includes('DUPLICATE_MAIN_VOLUME')) {
+            issues.push({ severity: 'WARNING', code: 'DUPLICATE_MAIN_VOLUME', message: w });
+        } else if (w.includes('INCOHERENT_PALETTE')) {
+            issues.push({ severity: 'WARNING', code: 'INCOHERENT_PALETTE', message: w });
+        } else if (w.includes('OPENING_CLAMPED')) {
+            issues.push({ severity: 'WARNING', code: 'OPENING_CLAMPED', message: w });
         }
     }
 
@@ -210,6 +226,7 @@ export function auditFunctionalCoherence(spec, blueprint, schemaWarnings = [], b
 
     // 3. Protruding balcony / forebuilding depth & Level 2 access doorway check
     for (const v of volumes) {
+        if (compoundOnly || v.open_shared_walls) continue;
         const pSouth = v.z < D + 2 ? (v.z + v.depth) - D : 0;
         const pNorth = v.z + v.depth > -2 ? -v.z : 0;
         const pWest = v.x + v.width > -2 ? -v.x : 0;
@@ -223,7 +240,7 @@ export function auditFunctionalCoherence(spec, blueprint, schemaWarnings = [], b
         const topProt = candidates[0];
         if (!topProt || topProt.prot <= 0) continue;
 
-        if (topProt.prot === 1 && v.height < WH) {
+        if (topProt.prot === 1 && v.y === 0 && v.height < WH && v.top && ['terrace', 'crenellated'].includes(v.top.style)) {
             issues.push({
                 severity: 'WARNING',
                 code: 'SHALLOW_BALCONY_PROTRUSION',
@@ -254,7 +271,7 @@ export function auditFunctionalCoherence(spec, blueprint, schemaWarnings = [], b
 
     // 4. Main-building opening blocked by protruding volume
     for (const op of openings) {
-        if (op.volume) continue;
+        if (op.volume || compoundOnly) continue;
         let ex0, ex1, ez0, ez1;
         if (op.side === 'south') { ex0 = op.x_offset; ex1 = op.x_offset + op.width - 1; ez0 = D; ez1 = D; }
         else if (op.side === 'north') { ex0 = op.x_offset; ex1 = op.x_offset + op.width - 1; ez0 = -1; ez1 = -1; }
@@ -277,12 +294,60 @@ export function auditFunctionalCoherence(spec, blueprint, schemaWarnings = [], b
         }
     }
 
-    // 5. Multi-story interior floor advisory
-    if (WH >= 8 && (spec?.floor?.levels?.length || 0) < 2) {
+    // 4a. Opening-vs-opening overlap on the same face
+    for (let i = 0; i < openings.length; i++) {
+        const a = openings[i];
+        const ax0 = a.x_offset;
+        const ax1 = a.x_offset + a.width - 1;
+        const ay0 = a.y_from;
+        const ay1 = a.y_from + a.height - 1;
+        for (let j = i + 1; j < openings.length; j++) {
+            const b = openings[j];
+            if ((a.volume || null) !== (b.volume || null) || a.side !== b.side) continue;
+            const bx0 = b.x_offset;
+            const bx1 = b.x_offset + b.width - 1;
+            const by0 = b.y_from;
+            const by1 = b.y_from + b.height - 1;
+            if (ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0) {
+                issues.push({
+                    severity: 'WARNING',
+                    code: 'OPENING_OVERLAP',
+                    message: `Opening (${a.type} ${a.side}${a.volume ? ` vol=${a.volume}` : ''} x=${ax0}..${ax1}, y=${ay0}..${ay1}) overlaps opening (${b.type} ${b.side}${b.volume ? ` vol=${b.volume}` : ''} x=${bx0}..${bx1}, y=${by0}..${by1}); shift x_offset or widen the wall so neither overwrites the other.`,
+                });
+            }
+        }
+    }
+
+    // 4b. Stacked flat-box roof anti-pattern when pitched roof is expected
+    if (['gable', 'hip', 'pyramid', 'shed'].includes(spec?.roof?.style)) {
+        const stackedRoofVols = volumes.filter((v) => v.y >= Math.max(1, WH - 1) && (!v.top || v.top.style === 'flat'));
+        if (stackedRoofVols.length >= 2) {
+            issues.push({
+                severity: 'WARNING',
+                code: 'STACKED_FLAT_ROOF_VOLUMES',
+                message: `Found ${stackedRoofVols.length} flat-topped volumes stacked at/above wall_height (${stackedRoofVols.map((v) => v.id).join(', ')}); use roof.style='${spec.roof.style}' + roof_height + roof.pitch instead of stacking flat boxes.`,
+            });
+        }
+    }
+
+    // 5. Multi-story interior floor & vertical access advisories
+    if (!compoundOnly && WH >= 8 && (spec?.floor?.levels?.length || 0) < 2) {
         issues.push({
             severity: 'INFO',
             code: 'MISSING_UPPER_FLOOR',
             message: `Main wall_height=${WH} spans 2 stories, but floor.levels is [${(spec?.floor?.levels || []).join(',')}]; consider adding a Level 2 floor (e.g. [0, ${Math.floor(WH / 2)}]).`,
+        });
+    }
+    const hasMultiStory = (spec?.floor?.levels?.length || 0) >= 2
+        || volumes.some((v) => (v.floor_levels?.length || 0) >= 2);
+    const hasVerticalAccess = (interior.staircases?.length || 0) > 0
+        || (interior.ladders?.length || 0) > 0
+        || props.some((p) => p.kind === 'staircase');
+    if (hasMultiStory && !hasVerticalAccess) {
+        issues.push({
+            severity: 'INFO',
+            code: 'INTERIOR_NO_VERTICAL_ACCESS',
+            message: 'Multi-story building has floor_levels >= 2 but no interior staircases or ladders connecting floors.',
         });
     }
 
