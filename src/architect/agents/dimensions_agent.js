@@ -16,16 +16,35 @@ function clampInt(val, fallback, lo, hi) {
 const VALID_SHAPES = ['rectangle', 'L_shape', 'U_shape', 'T_shape', 'compound'];
 const VALID_CAMERAS = ['elevated_three_quarter', 'low_three_quarter', 'orthographic_front'];
 
-export function buildDimensionsSystemPrompt() {
+export function buildDimensionsSystemPrompt({ multiView = false } = {}) {
+    const imageIntro = multiView
+        ? [
+            'You are given MULTIPLE LABELED REFERENCE VIEWS (and on an outline revision, an 8-panel 4-face greybox comparison):',
+            '- Image 1: 2x2 Cardinal Orthographic Measurement Grid (`FRONT`, `BACK`, `LEFT`, `RIGHT`) with 0..100% X/Z and Y rulers.',
+            '- Image 2: Multi-View Reference Sheet showing all available clean angles (`FRONT`, `BACK`, `LEFT`, `RIGHT`, `3D ISO`, `TOP-DOWN`).',
+            '- Image 3 (if attached): Dedicated `TOP-DOWN` reference view.',
+            '',
+            'MULTI-VIEW EXACT BLOCK COUNTING RULES:',
+            '- Count main-body WALL `width` directly from `FRONT` & `BACK` (EXCLUDING 1-block roof eaves/overhangs!).',
+            '- Count main-body WALL `depth` directly from `LEFT` & `RIGHT` (EXCLUDING 1-block roof eaves/overhangs and front awnings!).',
+            '- STRICT INNER STRUCTURAL SHELL RULE: Measure `main_footprint.width` and `main_footprint.depth` from load-bearing CORNER PILLAR TO CORNER PILLAR ONLY! Strip off 1-block exterior decorative helper blocks (fences, trapdoors, shutters, door awnings, rear buttresses, protruding eave log ends, and roof overhangs) before counting wall width/depth. Example: if a compact cottage has corner logs with 3 wall columns between them (5 wall blocks total) plus 1-block side fences/overhangs outside, `width` is `5` (NOT `7` or `9`)!',
+            '- Count `wall_height` (ground Y=0 up to eave beam/wall top) and `roof_height` (eave to main ridge/peak, NOT counting tall chimney or top finials).',
+            '- Check `LEFT`, `RIGHT`, `BACK`, and `TOP-DOWN` to record exact `side_feature_spans` (`north`, `west`, `east` windows, buttresses, awnings) AND exact `chimney_spans` (`x`, `z`, `width`, `depth`, `y_from`, `top_y`)!',
+            '- Notice `camera_angle`: in multi-view mode, the orthogonal views are primary (`orthographic_front`) unless the primary shots are elevated.',
+        ]
+        : [
+            'You are given THREE images (and on an outline revision, a 4th 6-panel greybox comparison image):',
+            '- Image 1: Tightly cropped high-resolution reference photo.',
+            '- Image 2: The same photo with an external 0..100% measurement grid (X: 0->100 West->East; Y: 0->100 Ground->Top).',
+            '- Image 3: 2x Zoomed UPPER ROOFLINE & DEPTH GRID (Y = 42..100%) magnifying roof planes, rear parapet edges, inner 90° turns, and gable peaks.',
+        ];
+
     return [
         'You are Specialist Agent 1: Minecraft Outliner & 3D Shape Tracer.',
         'Your ONLY job is to trace the exact 2D top-down footprint shape (e.g. rectangle vs L-shape vs U-shape), count exact block spans, and define the 3D bounding boxes of every wing, tower, and protruding forebuilding/balcony.',
         'Do NOT pick Minecraft block IDs, textures, or interior furniture — later specialists handle those.',
         '',
-        'You are given THREE images (and on an outline revision, a 4th 6-panel greybox comparison image):',
-        '- Image 1: Tightly cropped high-resolution reference photo.',
-        '- Image 2: The same photo with an external 0..100% measurement grid (X: 0->100 West->East; Y: 0->100 Ground->Top).',
-        '- Image 3: 2x Zoomed UPPER ROOFLINE & DEPTH GRID (Y = 42..100%) magnifying roof planes, rear parapet edges, inner 90° turns, and gable peaks.',
+        ...imageIntro,
         '',
         'COORDINATE SYSTEM (strict):',
         '- X = 0..width-1 (West->East / Left->Right). Z = 0..depth-1 (North->South / Back->Front). Y = 0..wall_height-1 (Ground->Top).',
@@ -118,7 +137,13 @@ export function buildDimensionsSystemPrompt() {
         '  "front_feature_spans": [',
         '    { "feature": "main_arched_door", "target_volume": null, "x_from": 16, "x_to": 21, "y_from": 3, "y_to": 8, "stairs_steps": 3, "stairs_width": 6 }',
         '  ],',
-        '  "confidence_notes": "Any occluded rear edge predicted from symmetry"',
+        '  "side_feature_spans": [',
+        '    { "side": "west | east | north", "feature": "side_window", "u_from": 2, "u_to": 3, "y_from": 1, "y_to": 3, "note": "observed on left/right/back view" }',
+        '  ],',
+        '  "chimney_spans": [',
+        '    { "x": 4, "z": 3, "width": 1, "depth": 2, "y_from": 6, "top_y": 14, "note": "right slope chimney" }',
+        '  ],',
+        '  "confidence_notes": "Any occluded rear edge predicted from symmetry (or observed across multi-view)"',
         '}',
     ].join('\n');
 }
@@ -188,6 +213,30 @@ export function normalizeDimensionsExtraction(raw) {
         }))
         : [];
 
+    const side_feature_spans = Array.isArray(src.side_feature_spans)
+        ? src.side_feature_spans.slice(0, 32).filter((f) => f && typeof f === 'object').map((f) => ({
+            side: ['north', 'west', 'east', 'south'].includes(String(f.side).toLowerCase()) ? String(f.side).toLowerCase() : 'west',
+            feature: String(f.feature || 'feature').slice(0, 64),
+            u_from: clampInt(f.u_from, 1, 0, Math.max(width, depth)),
+            u_to: clampInt(f.u_to, 2, 0, Math.max(width, depth)),
+            y_from: clampInt(f.y_from, 0, 0, wall_height + roof_height + 4),
+            y_to: clampInt(f.y_to, 2, 0, wall_height + roof_height + 4),
+            note: String(f.note || '').slice(0, 180),
+        }))
+        : [];
+
+    const chimney_spans = Array.isArray(src.chimney_spans)
+        ? src.chimney_spans.slice(0, 4).filter((c) => c && typeof c === 'object').map((c) => ({
+            x: clampInt(c.x, 0, -1, width),
+            z: clampInt(c.z, Math.floor(depth / 2), -1, depth),
+            width: clampInt(c.width, 1, 1, 6),
+            depth: clampInt(c.depth, 1, 1, 6),
+            y_from: clampInt(c.y_from, wall_height, 0, wall_height + roof_height),
+            top_y: clampInt(c.top_y, wall_height + roof_height + 2, wall_height + 1, wall_height + roof_height + 10),
+            note: String(c.note || '').slice(0, 180),
+        }))
+        : [];
+
     return {
         roof_plane_scan: (src.roof_plane_scan && typeof src.roof_plane_scan === 'object') ? src.roof_plane_scan : null,
         building_topology,
@@ -213,6 +262,8 @@ export function normalizeDimensionsExtraction(raw) {
         floor_levels,
         volumes,
         front_feature_spans,
+        side_feature_spans,
+        chimney_spans,
         confidence_notes: String(src.confidence_notes || '').slice(0, 300),
     };
 }
@@ -300,16 +351,35 @@ export function buildGreyboxSpecFromOutline(dimensionsData) {
     };
 }
 
-export async function runOutlineGateAgent(vlm, { croppedBuffer = null, rooflineBuffer = null, outlineCompareBuffer, imageName = 'reference.png' }) {
+export async function runOutlineGateAgent(vlm, {
+    croppedBuffer = null,
+    rooflineBuffer = null,
+    outlineCompareBuffer,
+    imageName = 'reference.png',
+    multiView = false,
+    allViewsSheetBuffer = null,
+}) {
+    const panelDesc = multiView
+        ? [
+            '- Image 1: Full Multi-View Reference Sheet (all captured angles).',
+            '- Image 2: 8-panel (2x4) Multi-View Greybox Outline Comparison:',
+            '  * Row 1 (Ground Truth): `REF FRONT` | `REF SIDE` | `REF BACK` | `REF TOP/ISO`',
+            '  * Row 2 (Greybox Outline): `OUTLINE FRONT (X,Y)` | `OUTLINE SIDE (Z,Y)` | `OUTLINE BACK (X,Y)` | `OUTLINE TOP-DOWN (X,Z)`',
+            'Verify ALL 4 faces + top-down: main wall width, main wall depth, wall_height, roof_height, roof overhang, footprint shape, and wing/tower positions!',
+        ]
+        : [
+            '- Image 1: FULL-RESOLUTION Reference Photo.',
+            ...(rooflineBuffer ? ['- Image 2: 2x Zoomed UPPER ROOFLINE & DEPTH GRID (Y=42..100%).'] : []),
+            `- ${rooflineBuffer ? 'Image 3' : 'Image 2'}: 6-panel Greybox Outline Strip:`,
+            '  * Panel 1 (Top-Left): Reference Photo | Panel 2 (Top-Mid): Outline Front-Elevated (~23°, matches elevated-front shots!) | Panel 3 (Top-Right): Outline 3D Iso (45°)',
+            '  * Panel 4 (Bottom-Left): Outline Top-Down Footprint | Panel 5 (Bottom-Mid): Outline Front (0° Ortho) | Panel 6 (Bottom-Right): Upper Roofline Zoom (Y=42..100%)',
+        ];
+
     const systemPrompt = [
         'You are a STRICT, ADVERSARIAL Greybox Outline Gate.',
         'You are NOT told what the outliner intended — inspect the images blindly and reject ANY mismatch!',
-        'Compare the Reference Photo & Upper Roofline Zoom directly against the 6-panel Greybox Outline Render:',
-        '- Image 1: FULL-RESOLUTION Reference Photo.',
-        ...(rooflineBuffer ? ['- Image 2: 2x Zoomed UPPER ROOFLINE & DEPTH GRID (Y=42..100%).'] : []),
-        `- ${rooflineBuffer ? 'Image 3' : 'Image 2'}: 6-panel Greybox Outline Strip:`,
-        '  * Panel 1 (Top-Left): Reference Photo | Panel 2 (Top-Mid): Outline Front-Elevated (~23°, matches elevated-front shots!) | Panel 3 (Top-Right): Outline 3D Iso (45°)',
-        '  * Panel 4 (Bottom-Left): Outline Top-Down Footprint | Panel 5 (Bottom-Mid): Outline Front (0° Ortho) | Panel 6 (Bottom-Right): Upper Roofline Zoom (Y=42..100%)',
+        'Compare the Reference Photo(s) directly against the Greybox Outline Render:',
+        ...panelDesc,
         '',
         'MANDATORY OBSERVE-BEFORE-CLASSIFY CHECK:',
         'Step 1 — Independently examine Image 1 (full-res Reference Photo) + Upper Roofline Zoom FIRST and fill `photo_facts` (`roof_plane_check` BEFORE `footprint_shape_in_photo`!):',
@@ -360,7 +430,9 @@ export async function runOutlineGateAgent(vlm, { croppedBuffer = null, rooflineB
         'Return ONLY valid JSON.',
     ].join('\n\n');
 
-    const imageBuffers = [croppedBuffer, rooflineBuffer, outlineCompareBuffer].filter(Boolean);
+    const imageBuffers = multiView
+        ? [allViewsSheetBuffer || croppedBuffer, outlineCompareBuffer].filter(Boolean)
+        : [croppedBuffer, rooflineBuffer, outlineCompareBuffer].filter(Boolean);
 
     let rawText = '';
     let parsed = null;
@@ -424,8 +496,12 @@ export async function runDimensionsAgent(vlm, {
     previousOutline = null,
     gateFeedback = null,
     outlineCompareBuffer = null,
+    multiView = false,
+    orthoGridSheetBuffer = null,
+    allViewsSheetBuffer = null,
+    topBuffer = null,
 }) {
-    const systemPrompt = buildDimensionsSystemPrompt();
+    const systemPrompt = buildDimensionsSystemPrompt({ multiView });
     const isRevision = Boolean(previousOutline && gateFeedback);
     const userText = isRevision
         ? [
@@ -433,21 +509,32 @@ export async function runDimensionsAgent(vlm, {
             `Gate issues: ${JSON.stringify(gateFeedback.issues || [])}`,
             `Fix instructions: ${gateFeedback.fix_instructions || ''}`,
             `Previous outline JSON: ${JSON.stringify(previousOutline, null, 2)}`,
-            'Compare the 6-panel Greybox Render (Front-Elevated ~23° + Iso + Top-Down) directly against Image 1, Image 2 (0..100% Grid), and Image 3 (Upper Roofline Zoom) and emit a corrected outline JSON fixing the roof depth/turns, proportions, and tower/wing placement.',
+            multiView
+                ? 'Compare the 8-panel 4-face Greybox Render directly against the Multi-View Ortho Grids & Multi-View Sheet and emit a corrected outline JSON fixing width/depth/wall_height/roof_height/footprint.'
+                : 'Compare the 6-panel Greybox Render (Front-Elevated ~23° + Iso + Top-Down) directly against Image 1, Image 2 (0..100% Grid), and Image 3 (Upper Roofline Zoom) and emit a corrected outline JSON fixing the roof depth/turns, proportions, and tower/wing placement.',
             'Return ONLY valid JSON.',
         ].join('\n\n')
         : [
             `Measure and trace the exact 3D geometry of ${imageName}.`,
-            'First inspect Image 3 (Upper Roofline & Depth Zoom, Y=42..100%) and Image 2 (0..100% Grid) to fill `roof_plane_scan` (west/center/east depth, background behind roof, inner 90° turns, front_flush vs recessed_rear mass Z positions), then derive `top_down_ascii` and `footprint_shape` strictly from those measurements.',
+            multiView
+                ? 'Use the 2x2 Cardinal Ortho Measurement Grids (FRONT/BACK/LEFT/RIGHT), the Multi-View Reference Sheet, and TOP-DOWN view to count exact wall width, exact wall depth, wall_height, roof_height, side_feature_spans, and chimney_spans.'
+                : 'First inspect Image 3 (Upper Roofline & Depth Zoom, Y=42..100%) and Image 2 (0..100% Grid) to fill `roof_plane_scan` (west/center/east depth, background behind roof, inner 90° turns, front_flush vs recessed_rear mass Z positions), then derive `top_down_ascii` and `footprint_shape` strictly from those measurements.',
             'Return ONLY valid JSON.',
         ].join('\n\n');
 
-    const imageBuffers = [
-        croppedBuffer,
-        gridBuffer,
-        ...(rooflineBuffer ? [rooflineBuffer] : []),
-        ...(isRevision && outlineCompareBuffer ? [outlineCompareBuffer] : []),
-    ].filter(Boolean);
+    const imageBuffers = multiView
+        ? [
+            orthoGridSheetBuffer || gridBuffer,
+            allViewsSheetBuffer || croppedBuffer,
+            topBuffer,
+            ...(isRevision && outlineCompareBuffer ? [outlineCompareBuffer] : []),
+        ].filter(Boolean)
+        : [
+            croppedBuffer,
+            gridBuffer,
+            ...(rooflineBuffer ? [rooflineBuffer] : []),
+            ...(isRevision && outlineCompareBuffer ? [outlineCompareBuffer] : []),
+        ].filter(Boolean);
 
     let rawText = '';
     let parsed = null;

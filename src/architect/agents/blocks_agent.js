@@ -7,6 +7,7 @@
  */
 import { parseJsonResponse } from '../vlm_client.js';
 import { resolveMaterialRef, sanitizePaletteEntries } from '../spec_schema.js';
+import { loadDetailPlaybookText } from '../palette_lookup.js';
 
 export function buildBlocksSystemPrompt(richCatalogText) {
     return [
@@ -22,7 +23,14 @@ export function buildBlocksSystemPrompt(richCatalogText) {
         '   - NEVER mix contrasting colors, wood logs (`*_log`), wood planks on plaster/stone, or slabs/stairs inside a `palettes` array! Putting `spruce_log` inside a `white_terracotta` palette ruins the wall with random brown confetti!',
         '   - For timber-framed plaster walls: set `palettes.wall_primary` to 100% clean plaster (e.g. `white_terracotta` or `smooth_sandstone` or `pale_oak_planks`) and put the dark wood beams into `role_blocks.timber_frame` and `role_blocks.wall_corners`!',
         '   - For pitched roofs with dark wood edge trim: put the main roof tiles (`orange_terracotta` / `bricks` / `spruce_stairs`) in `role_blocks.roof_slope` and the contrasting gable edge trim in `role_blocks.roof_barge`!',
-        '1. SMART BLOCK PLAYS (LOOK CLOSELY AT SILHOUETTE & EDGES):',
+        '1. SMART BLOCK PLAYS & DECORATIVE HELPERS (LOOK CLOSELY AT SILHOUETTE & EDGES):',
+        '   - Pitched Roofs: ALWAYS use `*_stairs` (`oak_stairs`, `spruce_stairs`, etc.) for `role_blocks.roof_slope` and `role_blocks.roof_barge` on sloped Minecraft roofs — NEVER plain flat `*_planks`!',
+        '   - Decorative Helpers (`block_plays[]` MUST list EVERY visible helper):',
+        '     * Trapdoors: vertical shutters (`*_trapdoor` next to glass) and flat thin door hoods/awnings (`half=top`).',
+        '     * Fences: porch/awning posts AND exterior side wall bracing struts (`fence_strut`).',
+        '     * Horizontal Logs: light square ring-grain wood ends under side eaves = `eave_beam` (e.g. `oak_log[axis=x]`), NEVER `light_gray_concrete` vents!',
+        '     * Stone Walls: narrower chimney neck right below chimney cap = `chimney_neck` (`stone_brick_wall`).',
+        '     * Stepped Buttress / Brackets / Sills: `*_stairs` / `*_slab` / `*_log`.',
         '   - Railings / Battlements: check if merlons or railings use `stone_brick_stairs` (or `*_stairs` / `*_slab` / `*_wall`) rather than plain full `stone_bricks` cubes! If stairs are used on top of the parapet, record `technique: "stairs_alternating" | "stairs_inward" | "stairs_outward"` and `crenellation_material: "stone_brick_stairs"`!',
         '   - Arched Doors/Windows: check if pointed or rounded arch curves are smoothed with inverted `*_stairs` (`arch_trim`).',
         '   - Corbels / Machicolations: inverted `*_stairs` flaring under parapet/tower crowns.',
@@ -46,6 +54,8 @@ export function buildBlocksSystemPrompt(richCatalogText) {
         '6. STRICT CATALOG GROUNDING:',
         '   - ONLY output exact plain Minecraft 1.21.4 block IDs from the catalog below (NO `minecraft:` prefix).',
         '   - Set unused roles to `null`.',
+        '',
+        loadDetailPlaybookText(),
         '',
         richCatalogText,
         '',
@@ -91,8 +101,14 @@ export function buildBlocksSystemPrompt(richCatalogText) {
         '    "awning_post": null,',
         '    "awning_post_base": null,',
         '    "chimney_shaft": null,',
+        '    "chimney_neck": null,',
         '    "chimney_cap": null,',
         '    "chimney_cap_top": null,',
+        '    "eave_beam": null,',
+        '    "fence_strut": null,',
+        '    "buttress_block": null,',
+        '    "buttress_cap": null,',
+        '    "gable_motif": null,',
         '    "foliage_bushes": "oak_leaves",',
         '    "lighting_primary": "torch",',
         '    "path_blocks": ["spruce_planks", "coarse_dirt"],',
@@ -218,6 +234,9 @@ export async function runBlocksAgent(vlm, {
     catalog,
     featuresData = null,
     imageName = 'reference.png',
+    multiView = false,
+    allViewsSheetBuffer = null,
+    isoBuffer = null,
 }) {
     const systemPrompt = buildBlocksSystemPrompt(richCatalogText);
     const featuresContext = featuresData
@@ -230,16 +249,24 @@ export async function runBlocksAgent(vlm, {
                 facade_openings: featuresData.facade_openings,
                 awnings_and_porches: featuresData.awnings_and_porches,
                 exterior_props_and_foliage: featuresData.exterior_props_and_foliage,
+                observed_face_details: featuresData.observed_face_details || null,
             }, null, 2),
         ].join('\n')
         : '';
 
     const userText = [
         `Identify EVERY faithful Minecraft 1.21.4 block ID AND smart block play (stair railings, curved arches, corbels, sills, slabs) visible in ${imageName} using the rich block descriptor catalog.`,
+        ...(multiView ? [
+            'MULTI-VIEW MATERIAL INSPECTION: Check ALL 6 angles (`FRONT`, `BACK`, `LEFT`, `RIGHT`, `3D ISO`, `TOP-DOWN`)! Notice any contrasting wood species between roof slopes (e.g. lighter oak planks/stairs) and darker gable bargeboard/trim (e.g. spruce stairs/planks), vertical barked oak logs vs stripped beams, chimney stone bricks, gable stone accents, and full `glass` blocks vs `glass_pane`.',
+        ] : []),
         featuresContext,
         'Double-check wood species tone + door hardware, whether parapet railings use stairs/slabs instead of full blocks, whether masonry is clean or mossy, and window glazing.',
         'Return ONLY valid JSON.',
     ].filter(Boolean).join('\n\n');
+
+    const imageBuffers = multiView
+        ? [allViewsSheetBuffer, isoBuffer || croppedBuffer].filter(Boolean)
+        : [croppedBuffer];
 
     let rawText = '';
     let parsed = null;
@@ -250,7 +277,7 @@ export async function runBlocksAgent(vlm, {
         const res = await vlm.sendVisionPrompt({
             systemPrompt,
             userText: attempt === 1 ? userText : `${userText}\nCRITICAL: Output a single valid JSON object ONLY.`,
-            imageBuffers: [croppedBuffer],
+            imageBuffers,
             maxTokens: 4096,
             temperature: 0.15,
         });

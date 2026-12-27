@@ -54,6 +54,12 @@ async function preloadBlueprintTextures(blueprint) {
         [...names].map(async (name) => {
             const c = await loadBlockTextureCanvas(name);
             if (c) map.set(name, c);
+            if (name.endsWith('_log') || name.endsWith('_stem')) {
+                try {
+                    const topC = await loadBlockTextureCanvas(`${name}_top`);
+                    if (topC) map.set(`${name}__top`, topC);
+                } catch { /* ignore missing end-grain texture */ }
+            }
         })
     );
     return map;
@@ -102,6 +108,11 @@ function drawElevationCell(ctx, cell, texMap, px, py, tile, viewDir, shade) {
 
     if (name.endsWith('_carpet')) {
         drawShadedTexture(ctx, tex, px, py + tile * 0.85, tile, tile * 0.15, shade);
+        return;
+    }
+
+    if (name.endsWith('_button')) {
+        drawShadedTexture(ctx, tex, px + tile * 0.3, py + tile * 0.36, tile * 0.4, tile * 0.28, shade);
         return;
     }
 
@@ -174,6 +185,16 @@ function drawElevationCell(ctx, cell, texMap, px, py, tile, viewDir, shade) {
         return;
     }
 
+    if ((name.endsWith('_log') || name.endsWith('_stem')) && texMap.has(`${name}__top`)) {
+        const isEndGrainVisible =
+            (states.axis === 'x' && (viewDir === 'left' || viewDir === 'right')) ||
+            (states.axis === 'z' && (viewDir === 'front' || viewDir === 'back'));
+        if (isEndGrainVisible) {
+            drawShadedTexture(ctx, texMap.get(`${name}__top`), px, py, tile, tile, shade);
+            return;
+        }
+    }
+
     drawShadedTexture(ctx, tex, px, py, tile, tile, shade);
 }
 
@@ -184,7 +205,7 @@ function drawElevationCell(ctx, cell, texMap, px, py, tile, viewDir, shade) {
 export async function renderElevation(
     blueprint,
     view = 'front',
-    { tileSize = 24, pad = 24, showCoords = false, originOffsetX = 0 } = {}
+    { tileSize = 24, pad = 24, showCoords = false, showGridLines = false, originOffsetX = 0, originOffsetZ = 0 } = {}
 ) {
     const texMap = await preloadBlueprintTextures(blueprint);
     const levels = blueprint.levels;
@@ -273,16 +294,41 @@ export async function renderElevation(
         }
     }
 
+    if (showGridLines) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+        ctx.lineWidth = 1;
+        for (let u = 0; u <= uMax; u++) {
+            const gx = padLeft + u * tileSize + 0.5;
+            ctx.beginPath();
+            ctx.moveTo(gx, pad);
+            ctx.lineTo(gx, groundY);
+            ctx.stroke();
+        }
+        for (let y = 0; y <= H_Y; y++) {
+            const gy = pad + y * tileSize + 0.5;
+            ctx.beginPath();
+            ctx.moveTo(padLeft, gy);
+            ctx.lineTo(padLeft + uMax * tileSize, gy);
+            ctx.stroke();
+        }
+        ctx.restore();
+    }
+
     if (showCoords) {
         ctx.save();
         ctx.font = 'bold 11px monospace';
         const step = uMax > 22 ? 2 : 1;
-        // X coordinate labels along bottom grass strip (in Spec coordinate space!)
+        // Coordinate labels along bottom grass strip (in Spec coordinate space!)
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         for (let u = 0; u < uMax; u++) {
-            const specX = originOffsetX + u;
-            if (u > 0 && u < uMax - 1 && Math.abs(specX) % step !== 0) continue;
+            let specCoord;
+            if (view === 'front') specCoord = originOffsetX + u;
+            else if (view === 'back') specCoord = originOffsetX + (W - 1 - u);
+            else if (view === 'left') specCoord = originOffsetZ + u;
+            else specCoord = originOffsetZ + (D - 1 - u); // right
+            if (u > 0 && u < uMax - 1 && Math.abs(specCoord) % step !== 0) continue;
             const cx = padLeft + u * tileSize + tileSize / 2;
             ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
             ctx.beginPath();
@@ -290,7 +336,7 @@ export async function renderElevation(
             ctx.lineTo(cx, groundY + 5);
             ctx.stroke();
             ctx.fillStyle = '#0f172a';
-            ctx.fillText(String(specX), cx, groundY + 7);
+            ctx.fillText(String(specCoord), cx, groundY + 7);
         }
         // Y coordinate labels along left margin
         ctx.textAlign = 'right';
@@ -752,11 +798,47 @@ export async function renderOutlineGateSuite(
     refImageBufferOrPath,
     outDir,
     prefix = 'outline_v1',
-    { bounds = null, rooflineBuffer = null } = {}
+    { bounds = null, rooflineBuffer = null, multiViewRefs = null } = {}
 ) {
     fs.mkdirSync(outDir, { recursive: true });
     const originOffsetX = Number.isFinite(bounds?.minX) ? bounds.minX : 0;
     const originOffsetZ = Number.isFinite(bounds?.minZ) ? bounds.minZ : 0;
+
+    if (multiViewRefs && typeof multiViewRefs === 'object') {
+        const sideView = multiViewRefs.right ? 'right' : 'left';
+        const sideRefBuf = multiViewRefs[sideView] || multiViewRefs.left || multiViewRefs.right || refImageBufferOrPath;
+        const fourthRefBuf = multiViewRefs.top || multiViewRefs.iso || refImageBufferOrPath;
+        const fourthLabel = multiViewRefs.top ? 'REF TOP-DOWN' : 'REF 3D ISO';
+        const [front, sideRen, back, top, refFront, refSide, refBack, refFourth] = await Promise.all([
+            renderElevation(blueprint, 'front', { showCoords: true, originOffsetX, originOffsetZ }),
+            renderElevation(blueprint, sideView, { showCoords: true, originOffsetX, originOffsetZ }),
+            renderElevation(blueprint, 'back', { showCoords: true, originOffsetX, originOffsetZ }),
+            renderTopDown(blueprint, { showCoords: true, originOffsetX, originOffsetZ }),
+            loadImage(multiViewRefs.front || refImageBufferOrPath),
+            loadImage(sideRefBuf),
+            loadImage(multiViewRefs.back || refImageBufferOrPath),
+            loadImage(fourthRefBuf),
+        ]);
+
+        const comparePath = `${outDir}/${prefix}.png`;
+        const comp = composePanelGrid([
+            { label: 'REF FRONT (SOUTH)', img: refFront },
+            { label: sideView === 'right' ? 'REF RIGHT (EAST)' : 'REF LEFT (WEST)', img: refSide },
+            { label: 'REF BACK (NORTH)', img: refBack },
+            { label: fourthLabel, img: refFourth },
+            { label: 'OUTLINE FRONT (X,Y)', img: front },
+            { label: sideView === 'right' ? 'OUTLINE RIGHT (Z,Y)' : 'OUTLINE LEFT (Z,Y)', img: sideRen },
+            { label: 'OUTLINE BACK (X,Y)', img: back },
+            { label: 'OUTLINE TOP-DOWN (X,Z)', img: top },
+        ], { cols: 4, panelW: 340, panelH: 320, headerH: 28, gap: 10 });
+
+        fs.writeFileSync(comparePath, comp.toBuffer('image/png'));
+        return {
+            paths: { compare: comparePath },
+            compareBuffer: comp.toBuffer('image/jpeg', { quality: 0.9 }),
+        };
+    }
+
     const [front, frontElev, iso, top, refImg, sixthImg] = await Promise.all([
         renderElevation(blueprint, 'front', { showCoords: true, originOffsetX }),
         renderFrontElevated(blueprint),
@@ -785,26 +867,30 @@ export async function renderOutlineGateSuite(
 }
 
 /**
- * Render all views and a 6-panel (2x3) comparison composite:
- * Row 1: [Reference Photo] | [Rendered Front] | [Rendered Isometric]
- * Row 2: [Top-Down Footprint] | [Rendered Back] | [Interior Floor Plan]
+ * Render all views and comparison composite(s):
+ * - Single-view mode: 6-panel (2x3) compare_r*.png
+ * - Multi-view mode: 8-panel (2x4) 4-face elevation comparison compare_r*.png + 6-panel (2x3) compare_r*_3d.png
  */
 export async function renderBlueprintSuite(
     blueprint,
     refImageBufferOrPath,
     outDir,
     prefix = 'render_r1',
-    { bounds = null, showFrontCoords = true, floorLevels = [0] } = {}
+    { bounds = null, showFrontCoords = true, floorLevels = [0], multiViewRefs = null } = {}
 ) {
     fs.mkdirSync(outDir, { recursive: true });
     const originOffsetX = Number.isFinite(bounds?.minX) ? bounds.minX : 0;
     const originOffsetZ = Number.isFinite(bounds?.minZ) ? bounds.minZ : 0;
-    const [front, back, left, right, iso, top, floorplan, refImg] = await Promise.all([
-        renderElevation(blueprint, 'front', { showCoords: showFrontCoords, originOffsetX }),
-        renderElevation(blueprint, 'back'),
-        renderElevation(blueprint, 'left'),
-        renderElevation(blueprint, 'right'),
+    const isMultiView = Boolean(multiViewRefs && typeof multiViewRefs === 'object');
+    const showSideCoords = isMultiView ? true : false;
+
+    const [front, back, left, right, iso, frontElev, top, floorplan, refImg] = await Promise.all([
+        renderElevation(blueprint, 'front', { showCoords: showFrontCoords, originOffsetX, originOffsetZ }),
+        renderElevation(blueprint, 'back', { showCoords: showSideCoords, originOffsetX, originOffsetZ }),
+        renderElevation(blueprint, 'left', { showCoords: showSideCoords, originOffsetX, originOffsetZ }),
+        renderElevation(blueprint, 'right', { showCoords: showSideCoords, originOffsetX, originOffsetZ }),
         renderIsometric(blueprint),
+        isMultiView ? renderFrontElevated(blueprint) : Promise.resolve(null),
         renderTopDown(blueprint, { showCoords: showFrontCoords, originOffsetX, originOffsetZ }),
         renderFloorPlan(blueprint, { floorLevels, originOffsetX, originOffsetZ }),
         loadImage(refImageBufferOrPath),
@@ -819,6 +905,7 @@ export async function renderBlueprintSuite(
         top: `${outDir}/${prefix}_top.png`,
         floorplan: `${outDir}/${prefix}_floorplan.png`,
         compare: `${outDir}/compare_${prefix.replace(/^render_/, '')}.png`,
+        ...(isMultiView ? { compare3d: `${outDir}/compare_${prefix.replace(/^render_/, '')}_3d.png` } : {}),
     };
 
     fs.writeFileSync(paths.front, front.toBuffer('image/png'));
@@ -828,6 +915,46 @@ export async function renderBlueprintSuite(
     fs.writeFileSync(paths.iso, iso.toBuffer('image/png'));
     fs.writeFileSync(paths.top, top.toBuffer('image/png'));
     fs.writeFileSync(paths.floorplan, floorplan.toBuffer('image/png'));
+
+    if (isMultiView) {
+        const [refFront, refBack, refLeft, refRight, refIso, refTop] = await Promise.all([
+            multiViewRefs.front ? loadImage(multiViewRefs.front) : Promise.resolve(refImg),
+            multiViewRefs.back ? loadImage(multiViewRefs.back) : Promise.resolve(refImg),
+            multiViewRefs.left ? loadImage(multiViewRefs.left) : Promise.resolve(refImg),
+            multiViewRefs.right ? loadImage(multiViewRefs.right) : Promise.resolve(refImg),
+            multiViewRefs.iso ? loadImage(multiViewRefs.iso) : Promise.resolve(refImg),
+            multiViewRefs.top ? loadImage(multiViewRefs.top) : Promise.resolve(refImg),
+        ]);
+
+        const compFaces = composePanelGrid([
+            { label: 'REF FRONT (SOUTH)', img: refFront },
+            { label: 'REF BACK (NORTH)', img: refBack },
+            { label: 'REF LEFT (WEST)', img: refLeft },
+            { label: 'REF RIGHT (EAST)', img: refRight },
+            { label: 'MC FRONT (X,Y)', img: front },
+            { label: 'MC BACK (X,Y)', img: back },
+            { label: 'MC LEFT (Z,Y)', img: left },
+            { label: 'MC RIGHT (Z,Y)', img: right },
+        ], { cols: 4, panelW: 360, panelH: 340, headerH: 28, gap: 10 });
+
+        const comp3d = composePanelGrid([
+            { label: 'REF 3D ISO', img: refIso },
+            { label: 'MC 3D ISO', img: iso },
+            { label: multiViewRefs.top ? 'REF TOP-DOWN' : 'REF FRONT', img: multiViewRefs.top ? refTop : refFront },
+            { label: 'MC TOP-DOWN (X,Z)', img: top },
+            { label: 'MC FRONT-ELEVATED', img: frontElev },
+            { label: 'INTERIOR FLOOR PLAN', img: floorplan },
+        ], { cols: 3, panelW: 420, panelH: 340, headerH: 30, gap: 12 });
+
+        fs.writeFileSync(paths.compare, compFaces.toBuffer('image/png'));
+        fs.writeFileSync(paths.compare3d, comp3d.toBuffer('image/png'));
+
+        return {
+            paths,
+            compareBuffer: compFaces.toBuffer('image/jpeg', { quality: 0.9 }),
+            compare3dBuffer: comp3d.toBuffer('image/jpeg', { quality: 0.9 }),
+        };
+    }
 
     const comp = composePanelGrid([
         { label: 'REFERENCE PHOTO', img: refImg },
@@ -841,5 +968,121 @@ export async function renderBlueprintSuite(
     const compareBuf = comp.toBuffer('image/png');
     fs.writeFileSync(paths.compare, compareBuf);
 
-    return { paths, compareBuffer: comp.toBuffer('image/jpeg', { quality: 0.9 }) };
+    return { paths, compareBuffer: comp.toBuffer('image/jpeg', { quality: 0.9 }), compare3dBuffer: null };
+}
+
+/**
+ * Render 3 high-resolution 2x2 per-face comparison strips (`fb`, `lr`, `3d`)
+ * plus standard `compare_*.png` / `compare_*_3d.png` receipts for P11 direct voxel refinement.
+ */
+export async function renderVoxelComparisonStrips(
+    blueprint,
+    multiViewRefs,
+    outDir,
+    prefix = 'voxel_r1',
+    { bounds = null } = {}
+) {
+    fs.mkdirSync(outDir, { recursive: true });
+    const tag = prefix.replace(/^(?:voxel|render)_/, '');
+    const originOffsetX = Number.isFinite(bounds?.minX) ? bounds.minX : 0;
+    const originOffsetZ = Number.isFinite(bounds?.minZ) ? bounds.minZ : 0;
+    const refs = multiViewRefs || {};
+    const fallbackRef = refs.front || refs.iso || Object.values(refs)[0];
+
+    const [front, back, left, right, iso, frontElev, top, floorplan, refFront, refBack, refLeft, refRight, refIso, refTop] = await Promise.all([
+        renderElevation(blueprint, 'front', { showCoords: true, showGridLines: true, originOffsetX, originOffsetZ }),
+        renderElevation(blueprint, 'back', { showCoords: true, showGridLines: true, originOffsetX, originOffsetZ }),
+        renderElevation(blueprint, 'left', { showCoords: true, showGridLines: true, originOffsetX, originOffsetZ }),
+        renderElevation(blueprint, 'right', { showCoords: true, showGridLines: true, originOffsetX, originOffsetZ }),
+        renderIsometric(blueprint),
+        renderFrontElevated(blueprint),
+        renderTopDown(blueprint, { showCoords: true, originOffsetX, originOffsetZ }),
+        renderFloorPlan(blueprint, { floorLevels: [0], originOffsetX, originOffsetZ }),
+        loadImage(refs.front || fallbackRef),
+        loadImage(refs.back || fallbackRef),
+        loadImage(refs.left || fallbackRef),
+        loadImage(refs.right || fallbackRef),
+        loadImage(refs.iso || fallbackRef),
+        loadImage(refs.top || fallbackRef),
+    ]);
+
+    const paths = {
+        front: `${outDir}/${prefix}_front.png`,
+        back: `${outDir}/${prefix}_back.png`,
+        left: `${outDir}/${prefix}_left.png`,
+        right: `${outDir}/${prefix}_right.png`,
+        iso: `${outDir}/${prefix}_iso.png`,
+        top: `${outDir}/${prefix}_top.png`,
+        floorplan: `${outDir}/${prefix}_floorplan.png`,
+        fb: `${outDir}/voxel_cmp_${tag}_fb.png`,
+        lr: `${outDir}/voxel_cmp_${tag}_lr.png`,
+        isoTop: `${outDir}/voxel_cmp_${tag}_3d.png`,
+        compare: `${outDir}/compare_${tag}.png`,
+        compare3d: `${outDir}/compare_${tag}_3d.png`,
+    };
+
+    fs.writeFileSync(paths.front, front.toBuffer('image/png'));
+    fs.writeFileSync(paths.back, back.toBuffer('image/png'));
+    fs.writeFileSync(paths.left, left.toBuffer('image/png'));
+    fs.writeFileSync(paths.right, right.toBuffer('image/png'));
+    fs.writeFileSync(paths.iso, iso.toBuffer('image/png'));
+    fs.writeFileSync(paths.top, top.toBuffer('image/png'));
+    fs.writeFileSync(paths.floorplan, floorplan.toBuffer('image/png'));
+
+    const stripOpts = { cols: 2, panelW: 520, panelH: 520, headerH: 28, gap: 10 };
+    const fbCanvas = composePanelGrid([
+        { label: 'REF FRONT (SOUTH)', img: refFront },
+        { label: 'MC FRONT (X,Y)', img: front },
+        { label: 'REF BACK (NORTH)', img: refBack },
+        { label: 'MC BACK (X,Y)', img: back },
+    ], stripOpts);
+
+    const lrCanvas = composePanelGrid([
+        { label: 'REF LEFT (WEST)', img: refLeft },
+        { label: 'MC LEFT (Z,Y)', img: left },
+        { label: 'REF RIGHT (EAST)', img: refRight },
+        { label: 'MC RIGHT (Z,Y)', img: right },
+    ], stripOpts);
+
+    const isoTopCanvas = composePanelGrid([
+        { label: 'REF 3D ISO', img: refIso },
+        { label: 'MC 3D ISO', img: iso },
+        { label: refs.top ? 'REF TOP-DOWN' : 'REF FRONT', img: refs.top ? refTop : refFront },
+        { label: 'MC TOP-DOWN (X,Z)', img: top },
+    ], stripOpts);
+
+    const compFaces = composePanelGrid([
+        { label: 'REF FRONT (SOUTH)', img: refFront },
+        { label: 'REF BACK (NORTH)', img: refBack },
+        { label: 'REF LEFT (WEST)', img: refLeft },
+        { label: 'REF RIGHT (EAST)', img: refRight },
+        { label: 'MC FRONT (X,Y)', img: front },
+        { label: 'MC BACK (X,Y)', img: back },
+        { label: 'MC LEFT (Z,Y)', img: left },
+        { label: 'MC RIGHT (Z,Y)', img: right },
+    ], { cols: 4, panelW: 360, panelH: 340, headerH: 28, gap: 10 });
+
+    const comp3d = composePanelGrid([
+        { label: 'REF 3D ISO', img: refIso },
+        { label: 'MC 3D ISO', img: iso },
+        { label: refs.top ? 'REF TOP-DOWN' : 'REF FRONT', img: refs.top ? refTop : refFront },
+        { label: 'MC TOP-DOWN (X,Z)', img: top },
+        { label: 'MC FRONT-ELEVATED', img: frontElev },
+        { label: 'INTERIOR FLOOR PLAN', img: floorplan },
+    ], { cols: 3, panelW: 420, panelH: 340, headerH: 30, gap: 12 });
+
+    fs.writeFileSync(paths.fb, fbCanvas.toBuffer('image/png'));
+    fs.writeFileSync(paths.lr, lrCanvas.toBuffer('image/png'));
+    fs.writeFileSync(paths.isoTop, isoTopCanvas.toBuffer('image/png'));
+    fs.writeFileSync(paths.compare, compFaces.toBuffer('image/png'));
+    fs.writeFileSync(paths.compare3d, comp3d.toBuffer('image/png'));
+
+    return {
+        paths,
+        fbBuffer: fbCanvas.toBuffer('image/jpeg', { quality: 0.93 }),
+        lrBuffer: lrCanvas.toBuffer('image/jpeg', { quality: 0.93 }),
+        isoTopBuffer: isoTopCanvas.toBuffer('image/jpeg', { quality: 0.93 }),
+        compareBuffer: compFaces.toBuffer('image/jpeg', { quality: 0.9 }),
+        compare3dBuffer: comp3d.toBuffer('image/jpeg', { quality: 0.9 }),
+    };
 }

@@ -19,6 +19,72 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const EXP_ROOT = path.join(REPO_ROOT, 'experiments/proxy-building-generation');
 
+export const CANONICAL_VIEWS = ['front', 'back', 'left', 'right', 'iso', 'top'];
+
+function resolveLocalPath(inputPath) {
+    let abs = path.isAbsolute(inputPath) ? inputPath : path.resolve(REPO_ROOT, inputPath);
+    if (!fs.existsSync(abs)) {
+        const expFallback = path.resolve(EXP_ROOT, inputPath);
+        if (fs.existsSync(expFallback)) abs = expFallback;
+    }
+    return abs;
+}
+
+export function resolveReferenceInputs(input) {
+    if (Buffer.isBuffer(input) || /^https?:\/\//i.test(String(input || ''))) {
+        return { mode: 'single', label: 'reference.png', primaryPath: input, views: {} };
+    }
+    const abs = resolveLocalPath(String(input || ''));
+    if (!fs.existsSync(abs)) {
+        throw new Error(`Image or build directory not found: "${input}" (resolved to ${abs})`);
+    }
+    if (!fs.statSync(abs).isDirectory()) {
+        return { mode: 'single', label: path.basename(abs), primaryPath: abs, views: { front: abs } };
+    }
+
+    const entries = fs.readdirSync(abs).filter((f) => /\.(png|jpe?g|webp)$/i.test(f)).sort();
+    if (entries.length === 0) {
+        throw new Error(`No image files (.png/.jpg/.jpeg/.webp) found in directory: ${abs}`);
+    }
+
+    const matchers = [
+        ['front', /^front$/i],
+        ['back', /^back$/i],
+        ['left', /^left$/i],
+        ['right', /^right$/i],
+        ['iso', /^(iso|iso_front|iso_front_right|3d|image)$/i],
+        ['top', /^(top|top_down|topdown|roof)$/i],
+    ];
+    const views = {};
+    let firstFile = null;
+    for (const file of entries) {
+        const full = path.join(abs, file);
+        if (!fs.statSync(full).isFile()) continue;
+        if (!firstFile) firstFile = full;
+        const base = path.basename(file, path.extname(file)).trim();
+        for (const [viewKey, re] of matchers) {
+            if (re.test(base) && !views[viewKey]) {
+                views[viewKey] = full;
+                break;
+            }
+        }
+    }
+    const primaryPath = views.front || views.iso || firstFile;
+    if (!primaryPath) {
+        throw new Error(`No readable image files found in directory: ${abs}`);
+    }
+    if (Object.keys(views).length === 0) {
+        views.front = primaryPath;
+    }
+    return {
+        mode: Object.keys(views).length >= 2 ? 'multiview' : 'single',
+        dirPath: abs,
+        label: path.basename(abs),
+        primaryPath,
+        views,
+    };
+}
+
 export async function loadReferenceImageRaw(imagePath) {
     if (Buffer.isBuffer(imagePath)) return imagePath;
     if (/^https?:\/\//i.test(imagePath)) {
@@ -26,11 +92,7 @@ export async function loadReferenceImageRaw(imagePath) {
         if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
         return Buffer.from(await res.arrayBuffer());
     }
-    let abs = path.isAbsolute(imagePath) ? imagePath : path.resolve(REPO_ROOT, imagePath);
-    if (!fs.existsSync(abs)) {
-        const expFallback = path.resolve(EXP_ROOT, imagePath);
-        if (fs.existsSync(expFallback)) abs = expFallback;
-    }
+    const abs = resolveLocalPath(imagePath);
     if (!fs.existsSync(abs)) {
         throw new Error(`Image not found: "${imagePath}" (resolved to ${abs})`);
     }
@@ -351,10 +413,13 @@ function renderGriddedCanvas(croppedCanvas, {
  * Draw external 0..100% X (left->right) and Y (bottom->top, matching Minecraft Y-up)
  * measurement rulers + faint 10% gridlines over a cropped building canvas.
  */
-export function renderMeasurementGrid(croppedCanvas) {
+export function renderMeasurementGrid(
+    croppedCanvas,
+    { headerText = 'MEASUREMENT GRID: X = 0..100% (West->East), Y = 0..100% (Ground->Top)' } = {}
+) {
     return renderGriddedCanvas(croppedCanvas, {
         yMinPct: 0,
-        headerText: 'MEASUREMENT GRID: X = 0..100% (West->East), Y = 0..100% (Ground->Top)',
+        headerText,
         marginL: 38,
         marginR: 16,
         marginT: 26,
@@ -428,6 +493,131 @@ export async function prepareReferenceImages(imagePathOrBuffer, { maxSide = 1024
         rooflineBuffer,
         cropBox,
         croppedDimensions: { width: cw, height: ch },
+        croppedCanvas,
+    };
+}
+
+export async function composeLabeledImageGrid(
+    items,
+    { cols = 2, panelW = 480, panelH = 420, headerH = 30, gap = 10 } = {}
+) {
+    const validItems = (items || []).filter((it) => it && it.buffer);
+    if (validItems.length === 0) return null;
+    const loaded = await Promise.all(validItems.map(async (it) => ({
+        label: it.label || '',
+        img: await loadImage(it.buffer),
+    })));
+    const rows = Math.ceil(loaded.length / cols);
+    const compW = cols * panelW + (cols + 1) * gap;
+    const compH = rows * (panelH + headerH) + (rows + 1) * gap;
+    const comp = createCanvas(compW, compH);
+    const ctx = comp.getContext('2d');
+
+    ctx.fillStyle = '#181b22';
+    ctx.fillRect(0, 0, compW, compH);
+
+    loaded.forEach((p, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const px = gap + col * (panelW + gap);
+        const py = gap + row * (panelH + headerH + gap);
+
+        ctx.fillStyle = '#282d37';
+        ctx.fillRect(px, py, panelW, headerH);
+        ctx.fillStyle = '#f1f5f9';
+        ctx.font = 'bold 13px sans-serif';
+        ctx.fillText(p.label, px + 10, py + Math.round(headerH * 0.68));
+
+        ctx.fillStyle = '#111317';
+        ctx.fillRect(px, py + headerH, panelW, panelH);
+
+        const scale = Math.min(panelW / p.img.width, panelH / p.img.height);
+        const dw = Math.round(p.img.width * scale);
+        const dh = Math.round(p.img.height * scale);
+        const ox = px + Math.round((panelW - dw) / 2);
+        const oy = py + headerH + Math.round((panelH - dh) / 2);
+        ctx.drawImage(p.img, ox, oy, dw, dh);
+    });
+
+    return comp.toBuffer('image/jpeg', { quality: 0.93 });
+}
+
+const ORTHO_GRID_HEADERS = {
+    front: 'FRONT (SOUTH): X=0..100% (West->East), Y=0..100% (Ground->Top)',
+    back: 'BACK (NORTH): X=100..0% (East->West), Y=0..100% (Ground->Top)',
+    left: 'LEFT (WEST): Z=0..100% (Back/North->Front/South), Y=0..100% (Ground->Top)',
+    right: 'RIGHT (EAST): Z=100..0% (Front/South->Back/North), Y=0..100% (Ground->Top)',
+};
+
+const CLEAN_VIEW_LABELS = {
+    front: 'FRONT (SOUTH)',
+    back: 'BACK (NORTH)',
+    left: 'LEFT (WEST)',
+    right: 'RIGHT (EAST)',
+    iso: '3D ISO (FRONT-RIGHT)',
+    top: 'TOP-DOWN',
+};
+
+export async function prepareMultiViewReferences(input, { maxSide = 1024 } = {}) {
+    const resolved = resolveReferenceInputs(input);
+    if (resolved.mode === 'single') {
+        const single = await prepareReferenceImages(resolved.primaryPath, { maxSide });
+        return {
+            ...single,
+            mode: 'single',
+            label: resolved.label,
+            viewNames: ['front'],
+            views: { front: single },
+            orthoGridSheetBuffer: null,
+            allViewsSheetBuffer: null,
+        };
+    }
+
+    const viewEntries = await Promise.all(
+        CANONICAL_VIEWS
+            .filter((k) => Boolean(resolved.views[k]))
+            .map(async (k) => {
+                const prep = await prepareReferenceImages(resolved.views[k], { maxSide });
+                if (ORTHO_GRID_HEADERS[k]) {
+                    const customGrid = renderMeasurementGrid(prep.croppedCanvas, { headerText: ORTHO_GRID_HEADERS[k] });
+                    prep.gridBuffer = customGrid.toBuffer('image/jpeg', { quality: 0.93 });
+                }
+                return [k, prep];
+            })
+    );
+    const views = Object.fromEntries(viewEntries);
+
+    const orthoItems = ['front', 'back', 'left', 'right']
+        .filter((k) => views[k]?.gridBuffer)
+        .map((k) => ({ label: CLEAN_VIEW_LABELS[k], buffer: views[k].gridBuffer }));
+    const orthoGridSheetBuffer = await composeLabeledImageGrid(orthoItems, {
+        cols: 2,
+        panelW: 520,
+        panelH: 460,
+        headerH: 28,
+        gap: 10,
+    });
+
+    const allItems = CANONICAL_VIEWS
+        .filter((k) => views[k]?.croppedBuffer)
+        .map((k) => ({ label: CLEAN_VIEW_LABELS[k] || k.toUpperCase(), buffer: views[k].croppedBuffer }));
+    const allViewsSheetBuffer = await composeLabeledImageGrid(allItems, {
+        cols: allItems.length <= 4 ? 2 : 3,
+        panelW: 440,
+        panelH: 380,
+        headerH: 28,
+        gap: 10,
+    });
+
+    const primary = views.front || views.iso || Object.values(views)[0];
+    return {
+        ...primary,
+        mode: 'multiview',
+        label: resolved.label,
+        viewNames: Object.keys(views),
+        views,
+        orthoGridSheetBuffer,
+        allViewsSheetBuffer,
     };
 }
 
@@ -596,4 +786,49 @@ export async function compareFrontSilhouettes(croppedRefBuffer, renderedBuffer, 
             warnings: [],
         };
     }
+}
+
+export async function compareMultiViewSilhouettes(viewsMap, renderPaths) {
+    const perView = {};
+    const warnings = [];
+    let maxAspectDiffPct = 0;
+    let maxThirdDiffPct = 0;
+
+    for (const viewKey of ['front', 'back', 'left', 'right', 'iso']) {
+        const refView = viewsMap?.[viewKey];
+        const renPath = renderPaths?.[viewKey];
+        if (!refView?.croppedBuffer || !renPath || !fs.existsSync(renPath)) continue;
+        const renBuf = fs.readFileSync(renPath);
+        const res = await compareFrontSilhouettes(refView.croppedBuffer, renBuf, {
+            mode: viewKey === 'iso' ? 'iso' : 'front',
+        });
+        perView[viewKey] = res;
+        if (res.aspectRatioDiffPct > maxAspectDiffPct) maxAspectDiffPct = res.aspectRatioDiffPct;
+        if (res.maxThirdDiffPct > maxThirdDiffPct) maxThirdDiffPct = res.maxThirdDiffPct;
+        for (const w of res.warnings || []) {
+            warnings.push(`[${viewKey.toUpperCase()}] ${w}`);
+        }
+    }
+
+    const primary = perView.front || perView.iso || Object.values(perView)[0] || {
+        mode: 'front',
+        refAspect: null,
+        renderAspect: null,
+        aspectRatioDiffPct: 0,
+        refThirds: [],
+        renderThirds: [],
+        maxThirdDiffPct: 0,
+    };
+
+    return {
+        mode: primary.mode,
+        refAspect: primary.refAspect,
+        renderAspect: primary.renderAspect,
+        aspectRatioDiffPct: maxAspectDiffPct || primary.aspectRatioDiffPct,
+        refThirds: primary.refThirds,
+        renderThirds: primary.renderThirds,
+        maxThirdDiffPct: maxThirdDiffPct || primary.maxThirdDiffPct,
+        perView,
+        warnings,
+    };
 }

@@ -7,10 +7,13 @@
  */
 import { parseJsonResponse } from '../vlm_client.js';
 
-export function buildBlueprintSystemPrompt() {
+export function buildBlueprintSystemPrompt({ multiView = false } = {}) {
     return [
         'You are Specialist Agent 5: Mindcraft Architectural Spec v2.1 Assembler.',
         'Your ONLY job is to synthesize a valid, complete Architectural Spec JSON v2.1 from the chained specialist reports provided to you (and on revision rounds, apply the Grader\'s exact `must_fix` list while preserving `keep_unchanged` and working `interior`).',
+        ...(multiView ? [
+            'MULTI-VIEW MODE: All 4 cardinal faces (`south`, `north`, `west`, `east`) + `iso` + `top` are ground-truth references. Model EVERY observed side/back window, shutter, awning, rear buttress, eave beam end, chimney, and gable detail accurately!',
+        ] : []),
         '',
         'STRICT GROUNDING RULES:',
         '1. Honor Agent 1\'s outline (`building_topology`, `footprint_shape`, `compound_only`, `ridge_axis`, `roof_pitch`, `volumes[]`, `open_shared_walls`, wide `stairs_width`).',
@@ -18,6 +21,7 @@ export function buildBlueprintSystemPrompt() {
         '   - For L/U/T shapes (`compound_only: true`), express connected wings in `volumes[]` with `open_shared_walls: true`.',
         '2. Implement EVERY visible feature from Agent 2 (roof/parapet profile, timber framing, jetties, every door & arch & stairs_approach, exact window counts & shutters/frame styles, awnings, chimneys, exterior props, coherent back/sides).',
         '3. Use ONLY validated Minecraft 1.21.4 block IDs from Agent 3 (plus `"air"` and Agent 4\'s interior staple blocks). Keep `palettes` strictly coherent (NEVER mix `*_log`, `*_slab`, `*_stairs`, or contrasting hues into a random palette — use `walls.timber_frame` for dark wood studs over clean plaster, and `roof.barge_material` for contrasting gable trim!).',
+        '3b. TWO-LAYER RULE: Keep `walls` clean structural blocks; use `*_stairs` (NOT flat `*_planks`) for sloped `roof.slope_material` & `roof.barge_material`; and place ALL non-structural exterior helper details via `exterior_details[]` (`fence_strut`, `eave_beam`, `buttress`, `bracket`), `awnings[]` (flat trapdoor/slab canopies + fence posts), `openings[].shutters`/`shutter_sides`/`sill`, `chimneys[].neck_material` (`stone_brick_wall`), and `cell_overrides[]` (e.g., gable stone motifs)!',
         '4. Embed Agent 4\'s complete `interior` (`partitions`, `staircases`, `ladders`, `furnishings`) plus `lighting` torches as interior `props[]`.',
         '5. On revision rounds, fix EVERY item in `must_fix` and EVERY deterministic audit issue while STRICTLY keeping everything in `keep_unchanged` (and `interior`, unless `must_fix` explicitly targets interior) intact.',
         '',
@@ -25,14 +29,21 @@ export function buildBlueprintSystemPrompt() {
         '- X = West->East, Z = North->South (South = FRONT facade), Y = Ground->Top.',
         '- `dimensions.compound_only`: `true` ONLY for L/U/T compound footprints built purely from `volumes[]`; `false` for single-body buildings (houses, cottages, castles with a single main body).',
         '- `walls.timber_frame`: optional `{ material, y_from, y_to, spacing, sides, horizontal_y, include_gable }` for regular vertical timber studs + beams over clean plaster bands (set `include_gable: true` to extend vertical studs & `horizontal_y` beams cleanly into gable triangles)!',
-        '- `roof`: for pitched houses, NEVER set `crenellation_style` or battlements! Set `style: "gable"`, `ridge_axis: "x"|"z"`, `pitch: "normal"|"steep"`, `overhang: 1`, `slope_material` (main roof tile color), `barge_material` (optional contrasting gable edge timber), `gable_fill`. For flat-top castles, use `style: "crenellated"`, `terrace_material` recessed inside `parapet_material`, and `crenellation_style`.',
+        '- `roof`: for pitched houses, NEVER set `crenellation_style` or battlements! Set `style: "gable"`, `ridge_axis: "x"|"z"`, `pitch: "normal"|"steep"`, `overhang: 1`, `slope_material` (main roof tile color), `barge_material` (optional contrasting gable edge timber), `finial_height` (`0..3` raised blocks on gable barge peak ends), `gable_fill`. For flat-top castles, use `style: "crenellated"`, `terrace_material` recessed inside `parapet_material`, and `crenellation_style`.',
         '- `volumes[]`: ALWAYS use `{ id, x, y, z, width, depth, height }` (NEVER `x_from/x_to`!). ONLY use for genuine separate towers, forebuildings, balconies, or L/U/T wings — NEVER use `volumes[]` for window shutters (use `openings[].shutters`!) or same-footprint upper-floor walls (use `walls.bands` + `walls.timber_frame` + `walls.trim` with `protrude: true`!).',
         '- `openings[]`:',
-        '  * Target sub-volumes via `"volume": "<volume_id>"` (or `null` for main wall when `compound_only: false`). On gable ends, `y_from` can extend into the gable triangle (`y_from >= wall_height`) for gable/attic windows!',
+        '  * Target sub-volumes via `"volume": "<volume_id>"` (or `null` for main wall when `compound_only: false`). Works on ALL 4 sides (`"south" | "north" | "west" | "east"`). On gable ends, `y_from` can extend into the gable triangle (`y_from >= wall_height`) for gable/attic windows!',
         '  * For elevated arched doors above stairs: `y_from >= stairs_approach.steps`. Pointed/rounded arches need `height >= 5`, `recess: 1`, `recess_material`, `door_width: 2`, and optional `arch_trim: "<stairs_id>"`.',
-        '  * Optional `shutters: "<trapdoor_id>"` adds open vertical shutters flanking window jambs.',
+        '  * Optional `shutters: "<trapdoor_id>"` adds open vertical shutters flanking window jambs; optional `shutter_sides: ["left", "right"] | ["right"] | ["left"]` controls which side(s) get shutters.',
         '  * `stairs_approach.width` can be wide (e.g., 6-8+ blocks wide) to match the photo!',
         '  * Never put `torch` as multi-high window `fill`; never stack open doorway directly above a closed door.',
+        '- `chimneys[]`: `{ x, z, width, depth, y_from, top_y, material, neck_material, cap, cap_top }`. Use `neck_material: "stone_brick_wall"` when the chimney tapers inward right below the top cap! When `cap` is set, it caps the full `width x depth` chimney top cleanly.',
+        '- `exterior_details[]`: Non-structural Layer-2 helper blocks mounted 1 block OUTSIDE the shell (`outOffset = 1`):',
+        '  * `{ kind: "fence_strut", side, u, y_from, y_to, block: "<*_fence>", base_block?: "<id>", cap_block?: "<*_slab|_trapdoor>" }`',
+        '  * `{ kind: "eave_beam", side, u, y, block: "<*_log>" }` (protruding horizontal eave beam / purlin ends with outward log axis!)',
+        '  * `{ kind: "buttress", side, u, width, y_from, y_to, block: "<*_log|stone>", cap_block?: "<*_stairs>" }` (auto-orients stair cap inward!)',
+        '  * `{ kind: "bracket", side, u, y, block: "<*_stairs|_trapdoor|_slab>" }` (auto-orients inverted stair/top-trapdoor corbel!)',
+        '- `cell_overrides[]`: Up to 256 exact `{ x, y, z, block }` entries (with optional blockstates like `oak_log[axis=x]`, `spruce_stairs[facing=north,half=bottom]`, `stone`, `spruce_trapdoor[facing=east,half=top,open=false]`). USE `cell_overrides[]` for bespoke micro-details (e.g. gable stone motifs, flared chimney caps)!',
         '- `interior`: `{ partitions: [...], staircases: [...], ladders: [...], furnishings: [...] }` compiled deterministically inside the shell.',
         '',
         'OUTPUT SCHEMA v2.1 (return ONLY a single valid JSON object — NO prose, NO markdown outside JSON):',
@@ -56,6 +67,9 @@ export function buildBlueprintSystemPrompt() {
         '    { "type": "door", "side": "south", "volume": null, "x_offset": 4, "y_from": 0, "width": 2, "height": 3, "arch": "none", "arch_trim": null, "recess": 0, "recess_material": null, "door_width": 2, "fill": "<door_id_or_air>", "step": null, "stairs_approach": null }',
         '  ],',
         '  "awnings": [],',
+        '  "exterior_details": [',
+        '    { "kind": "eave_beam", "side": "west", "u": 1, "y": 4, "block": "oak_log" }',
+        '  ],',
         '  "chimneys": [],',
         '  "overgrowth": [],',
         '  "props": [ { "kind": "torch | lantern | bush | barrel | chest | block", "x": 1, "y": 1, "z": 2, "width": 1, "height": 1, "depth": 1, "block": "<id>", "support_block": null, "facing": null } ],',
@@ -72,10 +86,12 @@ export async function runBlueprintInitialAgent(vlm, {
     blocksData,
     interiorData = null,
     imageName = 'reference.png',
+    multiView = false,
+    allViewsSheetBuffer = null,
 }) {
-    const systemPrompt = buildBlueprintSystemPrompt();
+    const systemPrompt = buildBlueprintSystemPrompt({ multiView });
     const userText = [
-        `Assemble the complete Round 1 Architectural Spec JSON v2.1 for ${imageName} from the 4 chained specialist reports below (use the attached photo only as a spatial cross-check).`,
+        `Assemble the complete Round 1 Architectural Spec JSON v2.1 for ${imageName} from the 4 chained specialist reports below (${multiView ? 'use the attached Multi-View Sheet to cross-check all 6 angles' : 'use the attached photo only as a spatial cross-check'}).`,
         '',
         '=== SPECIALIST 1: LOCKED 2D/3D OUTLINE & VOLUME MAP ===',
         JSON.stringify(dimensionsData, null, 2),
@@ -91,7 +107,7 @@ export async function runBlueprintInitialAgent(vlm, {
         '',
         'Double-check before responding:',
         '- Honor `compound_only` & `open_shared_walls` if Agent 1 traced an L/U/T footprint.',
-        '- Apply Agent 3\'s `block_plays` (stair crenellations, arch_trim, corbels) and wide `stairs_approach.width`.',
+        '- Implement EVERY helper in Agent 2\'s `decorative_helpers[]` and Agent 3\'s `block_plays[]` (`exterior_details[]`, `awnings[]`, `openings[].shutters`/`sill`, `chimneys[].neck_material`, stair slopes, wide `stairs_approach.width`).',
         '- Include ALL of Agent 4\'s `interior` (`partitions`, `staircases`, `ladders`, `furnishings`) and `lighting` torches.',
         'Return ONLY the valid Architectural Spec JSON v2.1.',
     ].join('\n');
@@ -101,11 +117,13 @@ export async function runBlueprintInitialAgent(vlm, {
     let usage = null;
     let totalLatency = 0;
 
+    const imageBuffers = [multiView ? (allViewsSheetBuffer || croppedBuffer) : croppedBuffer].filter(Boolean);
+
     for (let attempt = 1; attempt <= 2; attempt++) {
         const res = await vlm.sendVisionPrompt({
             systemPrompt,
             userText: attempt === 1 ? userText : `${userText}\nCRITICAL: Output ONLY one valid JSON object matching Schema v2.1.`,
-            imageBuffers: [croppedBuffer],
+            imageBuffers,
             maxTokens: 8192,
             temperature: 0.2,
         });
@@ -131,14 +149,16 @@ export async function runBlueprintInitialAgent(vlm, {
 
 export async function runBlueprintRevisionAgent(vlm, {
     compareBuffer,
+    compare3dBuffer = null,
     previousSpec,
     gradeReport,
     blocksData,
     audit,
     functionalAudit,
     roundNumber,
+    multiView = false,
 }) {
-    const systemPrompt = buildBlueprintSystemPrompt();
+    const systemPrompt = buildBlueprintSystemPrompt({ multiView });
     const auditLines = [];
     if (audit?.repairs?.length) {
         auditLines.push(`Physical Support Audit Repairs (FIX root cause so 0 repairs occur): ${JSON.stringify(audit.repairs.slice(0, 12))}`);
@@ -155,7 +175,9 @@ export async function runBlueprintRevisionAgent(vlm, {
 
     const userText = [
         `REVISION ROUND ${roundNumber}: Update the Architectural Spec JSON v2.1 to resolve EVERY item in the Grader's \`must_fix\` list and any deterministic audit issues, while STRICTLY preserving everything in \`keep_unchanged\` and the working \`interior\` layout unless \`must_fix\` targets it.`,
-        'Refer to the attached 6-panel comparison image (Front, 3D Iso, Top-Down Footprint, Back, and Interior Floor Plan).',
+        multiView
+            ? 'Refer to the attached Image 1 (8-panel 4-face REF vs MC comparison: Front, Back, Left, Right with X/Z/Y rulers) and Image 2 (6-panel 3D Iso, Top-Down, Front-Elevated, and Interior Floor Plan).'
+            : 'Refer to the attached 6-panel comparison image (Front, 3D Iso, Top-Down Footprint, Back, and Interior Floor Plan).',
         '',
         '=== GRADER REPORT ===',
         JSON.stringify(gradeReport, null, 2),
@@ -182,11 +204,15 @@ export async function runBlueprintRevisionAgent(vlm, {
     let usage = null;
     let totalLatency = 0;
 
+    const imageBuffers = multiView
+        ? [compareBuffer, compare3dBuffer].filter(Boolean)
+        : [compareBuffer];
+
     for (let attempt = 1; attempt <= 2; attempt++) {
         const res = await vlm.sendVisionPrompt({
             systemPrompt,
             userText: attempt === 1 ? userText : `${userText}\nCRITICAL: Output ONLY one valid JSON object matching Schema v2.1.`,
-            imageBuffers: [compareBuffer],
+            imageBuffers,
             maxTokens: 8192,
             temperature: 0.2,
         });

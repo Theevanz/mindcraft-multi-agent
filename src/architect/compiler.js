@@ -216,6 +216,16 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
         const span = ridgeAlongX ? d : w;
         const halfSpan = Math.ceil(span / 2);
         const maxSteps = Math.min(Math.max(1, rh), isSteep ? (halfSpan + oh) * 2 : (halfSpan + oh));
+        const WOOD_STAIR_RE = /^(oak|spruce|dark_oak|birch|acacia|jungle|mangrove|cherry|pale_oak|bamboo|crimson|warped)_stairs$/;
+        const resolveSolidBarge = () => {
+            const raw = pick(top.barge_material || top.fill_material);
+            const base = parseBlockString(raw).name;
+            if (WOOD_STAIR_RE.test(base)) return base.replace(/_stairs$/, '_planks');
+            if (base.endsWith('_stairs')) return pick(top.fill_material || 'stone_bricks');
+            return raw;
+        };
+        let peakY = null;
+        let peakCenter = null;
 
         const pickSlopeCell = (isGableEdge, facing, isSlopeEdge) => {
             const matRef = (isGableEdge && top.barge_material) ? top.barge_material : top.slope_material;
@@ -235,11 +245,13 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                 const zLow = z0 + inset;
                 const zHigh = z0 + d - 1 - inset;
                 if (zLow > zHigh) break;
+                peakY = y;
+                peakCenter = Math.floor((zLow + zHigh) / 2);
 
                 for (let x = x0 - oh; x <= x0 + w - 1 + oh; x++) {
                     const isGableEdge = x === x0 - oh || x === x0 + w - 1 + oh;
                     if (zLow === zHigh) {
-                        set(x, y, zLow, (isGableEdge && top.barge_material) ? pick(top.barge_material) : pick(top.fill_material));
+                        set(x, y, zLow, (isGableEdge && top.barge_material) ? resolveSolidBarge() : pick(top.fill_material));
                     } else {
                         const northBlk = pickSlopeCell(isGableEdge, 'south', true);
                         const southBlk = pickSlopeCell(isGableEdge, 'north', true);
@@ -258,6 +270,14 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                 for (let z = Math.max(z0, zLow + 1); z <= Math.min(z0 + d - 1, zHigh - 1); z++) {
                     set(x0, y, z, pick(gMat));
                     set(x0 + w - 1, y, z, pick(gMat));
+                }
+
+                if (isSteep && k === maxSteps - 1 && zHigh - zLow === 2) {
+                    const midZ = Math.floor((zLow + zHigh) / 2);
+                    for (let x = x0 - oh; x <= x0 + w - 1 + oh; x++) {
+                        const isGableEdge = x === x0 - oh || x === x0 + w - 1 + oh;
+                        set(x, y, midZ, (isGableEdge && top.barge_material) ? resolveSolidBarge() : pick(top.fill_material));
+                    }
                 }
 
                 if ((k === maxSteps - 1 || zHigh - zLow <= 1) && top.ridge_material) {
@@ -283,20 +303,25 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                 const xLow = x0 + inset;
                 const xHigh = x0 + w - 1 - inset;
                 if (xLow > xHigh) break;
+                peakY = y;
+                peakCenter = Math.floor((xLow + xHigh) / 2);
 
                 for (let z = z0 - oh; z <= z0 + d - 1 + oh; z++) {
                     const isGableEdge = z === z0 - oh || z === z0 + d - 1 + oh;
                     const isSlopeEdge = xLow !== xHigh;
-                    const westBlk = pickSlopeCell(isGableEdge, 'east', isSlopeEdge);
-                    const eastBlk = pickSlopeCell(isGableEdge, 'west', isSlopeEdge);
-
-                    set(xLow, y, z, westBlk);
-                    set(xHigh, y, z, eastBlk);
+                    if (xLow === xHigh && isGableEdge && top.barge_material) {
+                        set(xLow, y, z, resolveSolidBarge());
+                    } else {
+                        const westBlk = pickSlopeCell(isGableEdge, 'east', isSlopeEdge);
+                        const eastBlk = pickSlopeCell(isGableEdge, 'west', isSlopeEdge);
+                        set(xLow, y, z, westBlk);
+                        set(xHigh, y, z, eastBlk);
+                    }
 
                     if (z >= z0 && z <= z0 + d - 1) {
                         if (xLow + 1 <= x0 + w - 1 && xLow + 1 < xHigh) set(xLow + 1, y, z, pick(top.fill_material));
                         if (xHigh - 1 >= x0 && xHigh - 1 > xLow) set(xHigh - 1, y, z, pick(top.fill_material));
-                        if (xLow === xHigh) set(xLow, y, z, (isGableEdge && top.barge_material) ? pick(top.barge_material) : pick(top.fill_material));
+                        if (xLow === xHigh) set(xLow, y, z, (isGableEdge && top.barge_material) ? resolveSolidBarge() : pick(top.fill_material));
                     }
                 }
 
@@ -304,6 +329,14 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                 for (let x = Math.max(x0, xLow + 1); x <= Math.min(x0 + w - 1, xHigh - 1); x++) {
                     set(x, y, z0, pick(gMat));
                     set(x, y, z0 + d - 1, pick(gMat));
+                }
+
+                if (isSteep && k === maxSteps - 1 && xHigh - xLow === 2) {
+                    const midX = Math.floor((xLow + xHigh) / 2);
+                    for (let z = z0 - oh; z <= z0 + d - 1 + oh; z++) {
+                        const isGableEdge = z === z0 - oh || z === z0 + d - 1 + oh;
+                        set(midX, y, z, (isGableEdge && top.barge_material) ? resolveSolidBarge() : pick(top.fill_material));
+                    }
                 }
 
                 if ((k === maxSteps - 1 || xHigh - xLow <= 1) && top.ridge_material) {
@@ -314,6 +347,20 @@ function compileTopStructure({ x0, y0, z0, w, d, top, defaultRoofHeight, pick, s
                         if (alt && ((z - z0 + oh) % 2 !== 0)) continue;
                         placeRidgeCell(midX, ridgeY, z);
                     }
+                }
+            }
+        }
+
+        if ((top.finial_height || 0) > 0 && peakY !== null && peakCenter !== null) {
+            const ends = ridgeAlongX
+                ? [[x0 - oh, peakCenter], [x0 + w - 1 + oh, peakCenter]]
+                : [[peakCenter, z0 - oh], [peakCenter, z0 + d - 1 + oh]];
+            for (const [fx, fz] of ends) {
+                if (get(fx, peakY, fz) === 'air') {
+                    set(fx, peakY, fz, resolveSolidBarge());
+                }
+                for (let fh = 1; fh <= top.finial_height; fh++) {
+                    set(fx, peakY + fh, fz, resolveSolidBarge());
                 }
             }
         }
@@ -995,9 +1042,14 @@ export function compileSpecToBlueprint(
 
         // Exterior shutters (open vertical trapdoors flanking left & right window jambs)
         if (op.type === 'window' && op.shutters) {
-            const leftShutterU = u0 - 1;
-            const rightShutterU = u1 + 1;
-            for (const su of [leftShutterU, rightShutterU]) {
+            const shutterSides = new Set(Array.isArray(op.shutter_sides) ? op.shutter_sides : ['left', 'right']);
+            const flipLR = op.side === 'north' || op.side === 'east';
+            const viewerLeftU = flipLR ? u1 + 1 : u0 - 1;
+            const viewerRightU = flipLR ? u0 - 1 : u1 + 1;
+            const shutterUs = [];
+            if (shutterSides.has('left')) shutterUs.push(viewerLeftU);
+            if (shutterSides.has('right')) shutterUs.push(viewerRightU);
+            for (const su of shutterUs) {
                 if (su < 0 || su >= sideLen) continue;
                 const [sx, sz] = wallCellForSide(op.side, su, 1, box);
                 const [bx, bz] = wallCellForSide(op.side, su, 0, box);
@@ -1118,6 +1170,72 @@ export function compileSpecToBlueprint(
             }
             set(cx, aw.y, cz, blk);
             protectedCells.add(key(cx, aw.y, cz));
+        }
+    }
+
+    // 5c. Exterior Decorative Helper Layer (1 block outside structural shell, never overwrites protected cells)
+    const orientHelperBlock = (blk, side, kind) => {
+        const base = parseBlockString(blk).name;
+        if (base.includes('log') || base.includes('pillar') || base.includes('stem')) {
+            if (kind === 'eave_beam') {
+                const axis = (side === 'west' || side === 'east') ? 'x' : 'z';
+                return withState(blk, { axis });
+            }
+            return withState(blk, { axis: 'y' });
+        }
+        if (base.endsWith('_stairs')) {
+            if (kind === 'bracket') return withState(blk, { facing: OPPOSITE_SIDE[side], half: 'top' });
+            return withState(blk, { facing: OPPOSITE_SIDE[side], half: 'bottom' });
+        }
+        if (base.endsWith('_trapdoor')) {
+            return withState(blk, { facing: side, half: 'top', open: 'false' });
+        }
+        if (base.endsWith('_slab')) {
+            return withState(blk, { type: 'top' });
+        }
+        return blk;
+    };
+
+    for (const det of spec.exterior_details || []) {
+        if (det.kind === 'eave_beam' || det.kind === 'bracket') {
+            const [dx, dz] = wallCellForSide(det.side, det.u, 1);
+            if (protectedCells.has(key(dx, det.y, dz))) continue;
+            const blk = orientHelperBlock(pick(det.block), det.side, det.kind);
+            set(dx, det.y, dz, blk);
+            protectedCells.add(key(dx, det.y, dz));
+            continue;
+        }
+        if (det.kind === 'fence_strut') {
+            const [fx, fz] = wallCellForSide(det.side, det.u, 1);
+            for (let yy = det.y_from; yy <= det.y_to; yy++) {
+                if (protectedCells.has(key(fx, yy, fz))) continue;
+                const rawBlk = (yy === det.y_from && det.base_block) ? pick(det.base_block) : pick(det.block);
+                set(fx, yy, fz, orientHelperBlock(rawBlk, det.side, det.kind));
+                protectedCells.add(key(fx, yy, fz));
+            }
+            if (det.cap_block && !protectedCells.has(key(fx, det.y_to + 1, fz))) {
+                set(fx, det.y_to + 1, fz, orientHelperBlock(pick(det.cap_block), det.side, 'bracket'));
+                protectedCells.add(key(fx, det.y_to + 1, fz));
+            }
+            continue;
+        }
+        if (det.kind === 'buttress') {
+            const sideLen = (det.side === 'south' || det.side === 'north') ? W : D;
+            for (let du = 0; du < det.width; du++) {
+                const u = det.u + du;
+                if (u < 0 || u >= sideLen) continue;
+                const [bx, bz] = wallCellForSide(det.side, u, 1);
+                for (let yy = det.y_from; yy <= det.y_to; yy++) {
+                    if (protectedCells.has(key(bx, yy, bz))) continue;
+                    const rawBlk = (yy === det.y_from && det.base_block) ? pick(det.base_block) : pick(det.block);
+                    set(bx, yy, bz, orientHelperBlock(rawBlk, det.side, det.kind));
+                    protectedCells.add(key(bx, yy, bz));
+                }
+                if (det.cap_block && !protectedCells.has(key(bx, det.y_to + 1, bz))) {
+                    set(bx, det.y_to + 1, bz, orientHelperBlock(pick(det.cap_block), det.side, det.kind));
+                    protectedCells.add(key(bx, det.y_to + 1, bz));
+                }
+            }
         }
     }
 
@@ -1247,6 +1365,8 @@ export function compileSpecToBlueprint(
     };
     const safePlaceInterior = (x, y, z, blk) => {
         if (protectedCells.has(key(x, y, z))) return false;
+        if (!compoundOnly && (x <= 0 || x >= W - 1 || z <= 0 || z >= D - 1)) return false;
+        if (get(x, y, z) !== 'air') return false;
         if (!hasSolidFloor(x, y - 1, z)) return false;
         set(x, y, z, blk);
         return true;
@@ -1275,7 +1395,7 @@ export function compileSpecToBlueprint(
                     if (isCorner || (f.width <= 2 && f.depth <= 2)) {
                         safePlaceInterior(tx, f.y, tz, legBlk);
                     }
-                    if (!protectedCells.has(key(tx, f.y + 1, tz)) && hasSolidFloor(tx, f.y - 1, tz)) {
+                    if (!protectedCells.has(key(tx, f.y + 1, tz)) && get(tx, f.y + 1, tz) === 'air' && (compoundOnly || (tx > 0 && tx < W - 1 && tz > 0 && tz < D - 1)) && hasSolidFloor(tx, f.y - 1, tz)) {
                         set(tx, f.y + 1, tz, topBlk);
                     }
                 }
@@ -1342,11 +1462,11 @@ export function compileSpecToBlueprint(
             }
             if (ceilingY !== null && ceilingY >= f.y + 1) {
                 for (let cy = ceilingY - 1; cy > f.y; cy--) {
-                    if (!protectedCells.has(key(f.x, cy, f.z))) {
+                    if (!protectedCells.has(key(f.x, cy, f.z)) && get(f.x, cy, f.z) === 'air') {
                         set(f.x, cy, f.z, 'chain');
                     }
                 }
-                if (!protectedCells.has(key(f.x, f.y, f.z))) {
+                if (!protectedCells.has(key(f.x, f.y, f.z)) && get(f.x, f.y, f.z) === 'air') {
                     set(f.x, f.y, f.z, withState('lantern', { hanging: 'true' }));
                 }
             }
@@ -1358,19 +1478,25 @@ export function compileSpecToBlueprint(
     for (const ch of spec.chimneys || []) {
         const startY = Math.min(ch.y_from, WH);
         for (let y = startY; y <= ch.top_y; y++) {
+            const isNeck = Boolean(ch.neck_material) && y === ch.top_y - 1 && (ch.top_y - 1) >= startY;
+            const rowMat = isNeck ? ch.neck_material : ch.material;
             for (let dz = 0; dz < ch.depth; dz++) {
                 for (let dx = 0; dx < ch.width; dx++) {
-                    set(ch.x + dx, y, ch.z + dz, pick(ch.material));
+                    set(ch.x + dx, y, ch.z + dz, pick(rowMat));
                     chimneyCells.add(key(ch.x + dx, y, ch.z + dz));
                 }
             }
         }
         if (ch.cap) {
-            set(ch.x, ch.top_y + 1, ch.z, pick(ch.cap));
-            chimneyCells.add(key(ch.x, ch.top_y + 1, ch.z));
-            if (ch.cap_top) {
-                set(ch.x, ch.top_y + 2, ch.z, pick(ch.cap_top));
-                chimneyCells.add(key(ch.x, ch.top_y + 2, ch.z));
+            for (let dz = 0; dz < ch.depth; dz++) {
+                for (let dx = 0; dx < ch.width; dx++) {
+                    set(ch.x + dx, ch.top_y + 1, ch.z + dz, pick(ch.cap));
+                    chimneyCells.add(key(ch.x + dx, ch.top_y + 1, ch.z + dz));
+                    if (ch.cap_top) {
+                        set(ch.x + dx, ch.top_y + 2, ch.z + dz, pick(ch.cap_top));
+                        chimneyCells.add(key(ch.x + dx, ch.top_y + 2, ch.z + dz));
+                    }
+                }
             }
         }
     }

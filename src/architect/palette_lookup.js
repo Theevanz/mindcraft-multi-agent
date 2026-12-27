@@ -14,9 +14,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const DEFAULT_CATALOG_PATH = path.join(REPO_ROOT, 'data/block_descriptors.json');
 const DEFAULT_CORE_PATH = path.join(REPO_ROOT, 'data/architect_palette_core.txt');
+const DEFAULT_PLAYBOOK_PATH = path.join(REPO_ROOT, 'data/architect_detail_playbook.md');
 
 let cachedCatalog = null;
 let cachedCore = null;
+let cachedPlaybook = null;
 const hexLabCache = new Map();
 
 function getCachedHexLab(hex) {
@@ -67,6 +69,14 @@ export function loadCorePaletteText(corePath = DEFAULT_CORE_PATH) {
     if (cachedCore && corePath === DEFAULT_CORE_PATH) return cachedCore;
     const text = fs.readFileSync(corePath, 'utf8');
     if (corePath === DEFAULT_CORE_PATH) cachedCore = text;
+    return text;
+}
+
+export function loadDetailPlaybookText(playbookPath = DEFAULT_PLAYBOOK_PATH) {
+    if (cachedPlaybook && playbookPath === DEFAULT_PLAYBOOK_PATH) return cachedPlaybook;
+    if (!fs.existsSync(playbookPath)) return '';
+    const text = fs.readFileSync(playbookPath, 'utf8').trim();
+    if (playbookPath === DEFAULT_PLAYBOOK_PATH) cachedPlaybook = text;
     return text;
 }
 
@@ -327,7 +337,8 @@ export async function extractImagePaletteMatches(imagePathOrBuffer, catalog = lo
 }
 
 const ESSENTIAL_BLOCK_STAPLES = [
-    'glass_pane', 'black_stained_glass_pane', 'gray_stained_glass_pane', 'iron_bars',
+    'stone_bricks', 'stone_brick_stairs', 'stone_brick_slab', 'stone_brick_wall', 'cobblestone', 'stone',
+    'glass', 'glass_pane', 'black_stained_glass_pane', 'gray_stained_glass_pane', 'iron_bars',
     'oak_door', 'spruce_door', 'dark_oak_door', 'acacia_door', 'jungle_door',
     'torch', 'lantern', 'barrel', 'chest', 'crafting_table', 'furnace', 'bookshelf',
     'oak_leaves', 'spruce_leaves', 'azalea_leaves', 'moss_carpet', 'moss_block',
@@ -335,7 +346,7 @@ const ESSENTIAL_BLOCK_STAPLES = [
 ];
 
 const MATERIAL_FAMILY_ROOTS = [
-    { match: /^stone_brick/, siblings: ['stone_bricks', 'cracked_stone_bricks', 'mossy_stone_bricks', 'chiseled_stone_bricks', 'stone_brick_stairs', 'stone_brick_slab', 'stone_brick_wall', 'stone', 'andesite', 'polished_andesite'] },
+    { match: /^(?:cracked_|mossy_|chiseled_)?stone_brick/, siblings: ['stone_bricks', 'cracked_stone_bricks', 'mossy_stone_bricks', 'chiseled_stone_bricks', 'stone_brick_stairs', 'stone_brick_slab', 'stone_brick_wall', 'stone', 'andesite', 'polished_andesite'] },
     { match: /^(cobble|mossy_cobble)/, siblings: ['cobblestone', 'mossy_cobblestone', 'cobblestone_stairs', 'cobblestone_slab', 'cobblestone_wall', 'mossy_cobblestone_stairs', 'mossy_cobblestone_slab', 'mossy_cobblestone_wall'] },
     { match: /deepslate/, siblings: ['cobbled_deepslate', 'cobbled_deepslate_stairs', 'cobbled_deepslate_slab', 'deepslate_bricks', 'deepslate_brick_stairs', 'deepslate_brick_slab', 'deepslate_tiles', 'deepslate_tile_stairs', 'deepslate_tile_slab'] },
     { match: /^brick/, siblings: ['bricks', 'brick_stairs', 'brick_slab', 'brick_wall', 'terracotta', 'orange_terracotta'] },
@@ -374,13 +385,7 @@ function classifyPromptCategory(block) {
     return 'STONE, MASONRY & ROOFING';
 }
 
-/**
- * Zone-aware, family-expanded rich block catalog retrieval for dedicated Agent 3 (Blocks).
- * Samples foreground pixels globally, across 3 vertical architectural bands (upper/mid/lower),
- * and across high-chroma accent pixels so small accents (doors, awnings, chimneys, foliage)
- * are never drowned out by large walls.
- */
-export async function extractRichZonePalette(imagePathOrBuffer, catalog = loadBlockCatalog(), { maxMatches = 96 } = {}) {
+async function sampleZoneForegroundPixels(imagePathOrBuffer) {
     const img = await loadImage(imagePathOrBuffer);
     const maxSide = 112;
     const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
@@ -465,11 +470,15 @@ export async function extractRichZonePalette(imagePathOrBuffer, catalog = loadBl
         ? fgAll
         : rgbs.filter((p) => p[3] >= 128).map((p) => ({ rgb: p.slice(0, 3), lab: rgbToLab(p[0], p[1], p[2]) }));
 
+    return { fgAll: safeAll, fgUpper, fgMid, fgLower, fgAccent };
+}
+
+function buildRichPaletteFromSamples({ fgAll, fgUpper, fgMid, fgLower, fgAccent }, catalog, maxMatches) {
     const zoneClusters = {
-        global: kMeansLab(safeAll, 8, 12),
-        upper_roof: kMeansLab(fgUpper.length >= 10 ? fgUpper : safeAll, 5, 10),
-        middle_wall: kMeansLab(fgMid.length >= 10 ? fgMid : safeAll, 5, 10),
-        lower_base: kMeansLab(fgLower.length >= 10 ? fgLower : safeAll, 5, 10),
+        global: kMeansLab(fgAll, 8, 12),
+        upper_roof: kMeansLab(fgUpper.length >= 10 ? fgUpper : fgAll, 5, 10),
+        middle_wall: kMeansLab(fgMid.length >= 10 ? fgMid : fgAll, 5, 10),
+        lower_base: kMeansLab(fgLower.length >= 10 ? fgLower : fgAll, 5, 10),
         accents: fgAccent.length >= 10 ? kMeansLab(fgAccent, 5, 10) : [],
     };
 
@@ -605,4 +614,39 @@ export async function extractRichZonePalette(imagePathOrBuffer, catalog = loadBl
         matches: allSelected,
         richPromptText: lines.join('\n'),
     };
+}
+
+/**
+ * Zone-aware, family-expanded rich block catalog retrieval for dedicated Agent 3 (Blocks).
+ * Samples foreground pixels globally, across 3 vertical architectural bands (upper/mid/lower),
+ * and across high-chroma accent pixels so small accents (doors, awnings, chimneys, foliage)
+ * are never drowned out by large walls.
+ */
+export async function extractRichZonePalette(imagePathOrBuffer, catalog = loadBlockCatalog(), { maxMatches = 96 } = {}) {
+    const samples = await sampleZoneForegroundPixels(imagePathOrBuffer);
+    return buildRichPaletteFromSamples(samples, catalog, maxMatches);
+}
+
+/**
+ * Pool background-masked foreground pixels across multiple angle images
+ * (front/back/left/right/iso/top) before clustering, so materials visible only
+ * on side/back slopes (like oak roof slopes or rear stone buttresses) are captured.
+ */
+export async function extractMultiViewRichPalette(imageBuffers, catalog = loadBlockCatalog(), { maxMatches = 96 } = {}) {
+    const list = Array.isArray(imageBuffers)
+        ? imageBuffers.filter(Boolean)
+        : Object.values(imageBuffers || {}).filter(Boolean);
+    if (list.length === 0) throw new Error('extractMultiViewRichPalette requires at least one image.');
+    if (list.length === 1) return extractRichZonePalette(list[0], catalog, { maxMatches });
+
+    const allSamples = await Promise.all(list.map((buf) => sampleZoneForegroundPixels(buf)));
+    const pooled = { fgAll: [], fgUpper: [], fgMid: [], fgLower: [], fgAccent: [] };
+    for (const s of allSamples) {
+        pooled.fgAll.push(...s.fgAll);
+        pooled.fgUpper.push(...s.fgUpper);
+        pooled.fgMid.push(...s.fgMid);
+        pooled.fgLower.push(...s.fgLower);
+        pooled.fgAccent.push(...s.fgAccent);
+    }
+    return buildRichPaletteFromSamples(pooled, catalog, maxMatches);
 }

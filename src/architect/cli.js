@@ -9,6 +9,8 @@ import { fileURLToPath } from 'url';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import { generateBlueprintFromImage } from './architect_agent.js';
+import { generateVoxelBlueprintFromViews } from './voxel_architect.js';
+import { resolveReferenceInputs } from './image_prep.js';
 
 /**
  * Rewrite `--origin <val>` into `--origin=<val>` so negative X coordinates
@@ -45,9 +47,22 @@ export function parseOriginString(raw, fallback = [0, -60, 0]) {
  */
 export function parseCliArgs(rawArgv) {
     const args = yargs(normalizeCliArgv(rawArgv))
-        .option('image', { type: 'string', demandOption: true, describe: 'Path or URL to reference image' })
+        .option('image', { type: 'string', describe: 'Path or URL to reference image, OR path to a multi-angle build folder (front/back/left/right/iso/top)' })
+        .option('dir', { type: 'string', describe: 'Alias for --image when pointing to a multi-angle build folder' })
+        .option('pipeline', {
+            type: 'string',
+            default: 'auto',
+            choices: ['auto', 'voxel', 'spec'],
+            describe: 'Architect pipeline: auto (voxel for multi-view folders, spec for single images), voxel (P11 direct 3D voxel), or spec (P10.1 parametric DSL)',
+        })
+        .check((argv) => {
+            if (!argv.image && !argv.dir) {
+                throw new Error('Either --image or --dir is required.');
+            }
+            return true;
+        })
         .option('profile', { type: 'string', default: './profiles/muse1.json', describe: 'Mindcraft profile JSON for VLM' })
-        .option('rounds', { type: 'number', default: 6, describe: 'Max total synthesis+grade rounds (1-6; default 6 = R1 + up to 5 revisions with early exit)' })
+        .option('rounds', { type: 'number', describe: 'Max synthesis+grade rounds (default 4 for voxel, 6 for spec)' })
         .option('revisions', { type: 'number', describe: 'Optional explicit max revision loops after R1 (0-5); overrides --rounds' })
         .option('origin', { type: 'string', default: '0,-60,0', describe: 'World origin x,y,z' })
         .option('agents', { type: 'number', default: 2, describe: 'Builder agent count for initial_inventory' })
@@ -79,23 +94,53 @@ if (isMainModule()) {
         }
     };
 
-    generateBlueprintFromImage({
-        imagePath: args.image,
-        profilePath: args.profile,
-        rounds: args.rounds,
-        maxRevisions: args.revisions ?? null,
-        origin: args.origin,
-        agentCount: args.agents,
-        name: args.name,
-        runNumber: args.run ?? null,
-        onProgress: (evt) => {
-            if (args.jsonEvents) {
-                emitJson(evt);
-            } else {
-                console.log(`[${evt.stage}] ${evt.message}`);
-            }
-        },
-    })
+    const targetInput = args.image || args.dir;
+    let useVoxel = args.pipeline === 'voxel';
+    if (args.pipeline === 'auto') {
+        try {
+            useVoxel = resolveReferenceInputs(targetInput).mode === 'multiview';
+        } catch {
+            useVoxel = false;
+        }
+    }
+    const effectiveRounds = Number.isFinite(args.rounds) ? args.rounds : (useVoxel ? 4 : 6);
+
+    const runPromise = useVoxel
+        ? generateVoxelBlueprintFromViews({
+            imagePath: targetInput,
+            profilePath: args.profile,
+            rounds: effectiveRounds,
+            origin: args.origin,
+            agentCount: args.agents,
+            name: args.name,
+            runNumber: args.run ?? null,
+            onProgress: (evt) => {
+                if (args.jsonEvents) {
+                    emitJson(evt);
+                } else {
+                    console.log(`[${evt.stage}] ${evt.message}`);
+                }
+            },
+        })
+        : generateBlueprintFromImage({
+            imagePath: targetInput,
+            profilePath: args.profile,
+            rounds: effectiveRounds,
+            maxRevisions: args.revisions ?? null,
+            origin: args.origin,
+            agentCount: args.agents,
+            name: args.name,
+            runNumber: args.run ?? null,
+            onProgress: (evt) => {
+                if (args.jsonEvents) {
+                    emitJson(evt);
+                } else {
+                    console.log(`[${evt.stage}] ${evt.message}`);
+                }
+            },
+        });
+
+    runPromise
         .then((res) => {
             if (!args.jsonEvents) {
                 console.log('\nDONE:', res.summary);

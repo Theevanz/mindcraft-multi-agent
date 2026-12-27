@@ -6,22 +6,47 @@
  * and enforces hard deduction caps for shape, merged features, or missing doors.
  */
 import { parseJsonResponse } from '../vlm_client.js';
+import { loadDetailPlaybookText } from '../palette_lookup.js';
 
 export const PASS_OVERALL_THRESHOLD = 8.5;
 export const PASS_MIN_SUBSCORE = 7.5;
 
-export function buildGraderSystemPrompt() {
+export function buildGraderSystemPrompt({ multiView = false } = {}) {
+    const panelBlock = multiView
+        ? [
+            '- Image 1 is the 8-panel (2x4) 4-FACE GROUND-TRUTH COMPARISON (`REF` vs `MC` for all 4 cardinal walls with X/Z/Y rulers!):',
+            '  * Row 1 (Ground Truth): `REF FRONT (SOUTH)` | `REF BACK (NORTH)` | `REF LEFT (WEST)` | `REF RIGHT (EAST)`',
+            '  * Row 2 (Minecraft Mockup): `MC FRONT (X,Y)` | `MC BACK (X,Y)` | `MC LEFT (Z,Y)` | `MC RIGHT (Z,Y)`',
+            '- Image 2 is the 6-panel (2x3) 3D/TOP/INTERIOR SHEET:',
+            '  * Row 1: `REF 3D ISO` | `MC 3D ISO` | `REF TOP-DOWN`',
+            '  * Row 2: `MC TOP-DOWN (X,Z)` | `MC FRONT-ELEVATED` | `INTERIOR FLOOR PLAN`',
+        ]
+        : [
+            '- If two images are attached: Image 1 is the FULL-RESOLUTION Reference Photo (ground truth!); Image 2 is the 6-panel (2x3) comparison grid:',
+            '  * Panel 1 (Top-Left): Reference Photo | Panel 2 (Top-Mid): Front (South) w/ X/Y rulers | Panel 3 (Top-Right): 3D Iso',
+            '  * Panel 4 (Bottom-Left): Top-Down Footprint w/ X/Z rulers | Panel 5 (Bottom-Mid): Back (North) | Panel 6 (Bottom-Right): Interior Floor Plan',
+        ];
+
+    const backCriterion = multiView
+        ? '5. back_and_sides: STRICTLY compare `REF BACK`, `REF LEFT`, `REF RIGHT`, `REF ISO`, and `REF TOP` directly against `MC BACK`, `MC LEFT`, `MC RIGHT`, `MC ISO`, and `MC TOP`! HARD CAP <= 4.5 if back/side openings, shutter_sides, chimney X/Z/height, roof slope wood species vs bargeboard, rear buttress, or eave log beam ends mismatch the ground-truth references!'
+        : '5. back_and_sides: Are Panel 5 (back) & Panel 3 (sides) architecturally coherent with zero stray back doors or floating pixels?';
+
     return [
         'You are Specialist Agent 6: Independent, Adversarial, Photo-First Visual Blueprint Grader.',
-        'Your ONLY job is to independently compare the rendered 6-panel Minecraft mockup directly against the FULL-RESOLUTION Reference Photo and issue surgical coordinate-level fixes.',
+        'Your ONLY job is to independently compare the rendered Minecraft mockup directly against the Reference Photo(s) and issue surgical coordinate-level fixes.',
         'Do NOT write Spec JSON — ONLY grade and issue exact fixes.',
         '',
         'CRITICAL ANTI-ECHO-CHAMBER RULES:',
-        '- NEVER trust upstream Spec volume IDs (e.g. `left_rear_tower`, `center_front_forebuilding`) — treat them as potentially WRONG! Independently inspect the FULL-RESOLUTION Reference Photo FIRST.',
-        '- If two images are attached: Image 1 is the FULL-RESOLUTION Reference Photo (ground truth!); Image 2 is the 6-panel (2x3) comparison grid:',
-        '  * Panel 1 (Top-Left): Reference Photo | Panel 2 (Top-Mid): Front (South) w/ X/Y rulers | Panel 3 (Top-Right): 3D Iso',
-        '  * Panel 4 (Bottom-Left): Top-Down Footprint w/ X/Z rulers | Panel 5 (Bottom-Mid): Back (North) | Panel 6 (Bottom-Right): Interior Floor Plan',
-        '- NEVER ask Agent 5 to delete an upper terrace doorway or tower roof doorway without verifying on Image 1 (full-res photo) that it truly does not exist!',
+        '- NEVER trust upstream Spec volume IDs (e.g. `left_rear_tower`, `center_front_forebuilding`) — treat them as potentially WRONG! Independently inspect the Reference Photo(s) FIRST.',
+        ...panelBlock,
+        '- NEVER ask Agent 5 to delete an upper terrace doorway or tower roof doorway without verifying on the Reference Photo(s) that it truly does not exist!',
+        '',
+        loadDetailPlaybookText(),
+        '',
+        'VISUAL HELPER-BLOCK GROUNDING RULES (CRITICAL):',
+        '- NEVER mistake protruding horizontal log eave beam ends (circular oak wood rings under side eaves) for `light_gray_concrete` vents, and NEVER ask for `light_gray_concrete` window frames around glass!',
+        '- Sloped pitched roofs MUST use `*_stairs` (`roof.slope_material`, `roof.barge_material`), NOT flat `*_planks` cubes! Deduct if a pitched roof uses flat planks instead of stairs.',
+        '- Explicitly verify EVERY Layer-2 helper block visible in the references: window shutters (`openings[].shutters`), thin trapdoor/slab door canopies (`awnings[]`), exterior fence struts (`exterior_details[].kind="fence_strut"`), protruding eave log beam ends (`eave_beam`), rear/side buttresses (`buttress`), and tapered chimney necks (`chimneys[].neck_material="stone_brick_wall"`).',
         '',
         'MANDATORY STEP 1 — RECORD `photo_ground_truth` FROM IMAGE 1 BEFORE SCORING:',
         '- `building_type`: e.g. pitched_gable_house | medieval_castle | cottage | modern | temple.',
@@ -36,8 +61,8 @@ export function buildGraderSystemPrompt() {
         '2. silhouette_and_roof: HARD CAP <= 4.0 if the mockup has duplicate/floating stacked roofs, crenellations on a non-castle, stacked flat boxes instead of a pitched roof, or wrong roof color/shape (e.g., brown roof when Image 1 roof is bright orange)!',
         '3. materials_and_palette: HARD CAP <= 4.0 if clean walls/roofs are speckled with random confetti blocks (e.g., wood logs or planks randomly dotted across plaster, slabs inside full walls, or invented green moss)!',
         '4. front_features_and_openings: HARD CAP <= 4.5 if side-by-side features (e.g., protruding balcony + arched door) are merged into one box, or major windows/shutters/awnings/upper doors are missing or miscounted!',
-        '5. back_and_sides: Are Panel 5 (back) & Panel 3 (sides) architecturally coherent with zero stray back doors or floating pixels?',
-        '6. interior_design: Inspect Panel 6 (Interior Floor Plan) — coherent room flow, floor-to-floor stairs/ladders if multi-story, grouped furniture, unobstructed doorways.',
+        backCriterion,
+        '6. interior_design: Inspect Interior Floor Plan — coherent room flow, floor-to-floor stairs/ladders if multi-story, grouped furniture, unobstructed doorways & windows.',
         '',
         'SURGICAL FIX RULES:',
         '- Cite exact X/Y/Z ruler coordinates from Panel 2 & Panel 4 when describing fixes.',
@@ -201,6 +226,8 @@ function summarizeSpecForGrader(spec) {
             stairs_width: o.stairs_approach?.width || 0,
         })),
         awnings: spec.awnings || [],
+        exterior_details_count: (spec.exterior_details || []).length,
+        exterior_details: (spec.exterior_details || []).slice(0, 24),
         chimneys: spec.chimneys || [],
         overgrowth_count: (spec.overgrowth || []).length,
         exterior_props_count: (spec.props || []).length - interiorProps.length,
@@ -217,26 +244,38 @@ function summarizeSpecForGrader(spec) {
 export async function runGraderAgent(vlm, {
     croppedBuffer = null,
     compareBuffer,
+    compare3dBuffer = null,
     spec,
     blocksData,
     audit,
     functionalAudit,
     silhouetteMetrics = null,
     roundNumber,
+    multiView = false,
 }) {
-    const systemPrompt = buildGraderSystemPrompt();
+    const systemPrompt = buildGraderSystemPrompt({ multiView });
     const auditIssues = [
         ...(audit?.repairs || []).map((r) => `[PHYSICAL_REPAIR] ${r}`),
         ...(functionalAudit?.issues || []).map((i) => `[${i.severity}] (${i.code}) ${i.message}`),
         ...(silhouetteMetrics?.warnings || []).map((w) => `[SILHOUETTE_CHECK] ${w}`),
     ];
 
+    const perViewSummary = silhouetteMetrics?.perView
+        ? Object.entries(silhouetteMetrics.perView)
+            .map(([k, m]) => `${k}:ref=${m.refAspect}/mc=${m.renderAspect}(diff=${m.aspectRatioDiffPct}%)`)
+            .join(', ')
+        : '';
+
     const userText = [
-        `GRADE ROUND ${roundNumber}: First inspect Image 1 (full-resolution Reference Photo) to record \`photo_ground_truth\`, then strictly grade Image 2 (6-panel comparison grid) against Image 1.`,
+        multiView
+            ? `GRADE ROUND ${roundNumber} (MULTI-VIEW 360°): Compare Image 1 (8-panel REF vs MC for Front/Back/Left/Right) and Image 2 (6-panel 3D Iso, Top-Down, Front-Elevated, Interior Floor Plan) directly against the ground-truth references.`
+            : `GRADE ROUND ${roundNumber}: First inspect Image 1 (full-resolution Reference Photo) to record \`photo_ground_truth\`, then strictly grade Image 2 (6-panel comparison grid) against Image 1.`,
         `Blueprint stats: footprint=${audit.footprint}, levels=${audit.levelsCount}, blocks=${audit.totalBlocks}, physical_valid=${audit.valid}, repairs=${audit.repairs?.length || 0}, coherence=${functionalAudit.criticalCount}C/${functionalAudit.warningCount}W.`,
-        silhouetteMetrics
-            ? `Deterministic Silhouette Check: refAspect=${silhouetteMetrics.refAspect}, renderAspect=${silhouetteMetrics.renderAspect}, aspectDiff=${silhouetteMetrics.aspectRatioDiffPct}%, maxThirdHeightDiff=${silhouetteMetrics.maxThirdDiffPct}%.`
-            : '',
+        perViewSummary
+            ? `Multi-View Silhouette Check: ${perViewSummary}`
+            : (silhouetteMetrics
+                ? `Deterministic Silhouette Check: refAspect=${silhouetteMetrics.refAspect}, renderAspect=${silhouetteMetrics.renderAspect}, aspectDiff=${silhouetteMetrics.aspectRatioDiffPct}%, maxThirdHeightDiff=${silhouetteMetrics.maxThirdDiffPct}%.`
+                : ''),
         auditIssues.length
             ? `DETERMINISTIC AUDIT & SILHOUETTE ISSUES (MUST be included in must_fix):\n${auditIssues.map((l) => `- ${l}`).join('\n')}`
             : 'DETERMINISTIC AUDIT ISSUES: None (PASS).',
@@ -253,9 +292,9 @@ export async function runGraderAgent(vlm, {
         'Return ONLY the valid Grader JSON report.',
     ].filter(Boolean).join('\n');
 
-    const imageBuffers = croppedBuffer
-        ? [croppedBuffer, compareBuffer]
-        : [compareBuffer];
+    const imageBuffers = multiView
+        ? [compareBuffer, compare3dBuffer].filter(Boolean)
+        : (croppedBuffer ? [croppedBuffer, compareBuffer] : [compareBuffer]);
 
     let rawText = '';
     let parsed = null;

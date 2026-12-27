@@ -164,6 +164,7 @@ function normalizeTopOrRoof(srcObj, defaultStyle, resMat) {
         overhang,
         slope_material: resMat(roofSrc.slope_material, 'stone_brick_stairs'),
         barge_material: roofSrc.barge_material ? resMat(roofSrc.barge_material, 'spruce_stairs') : null,
+        finial_height: clampInt(roofSrc.finial_height, 0, 0, 3),
         fill_material: fillMat,
         ridge_material: roofSrc.ridge_material ? resMat(roofSrc.ridge_material, 'stone_brick_slab[type=bottom]') : null,
         ridge_pattern: roofSrc.ridge_pattern === 'alternating' ? 'alternating' : 'solid',
@@ -228,7 +229,9 @@ export function validateAndNormalizeSpec(rawSpec, catalog = loadBlockCatalog()) 
     const paletteNames = new Set(Object.keys(palettes));
     const resMat = (val, fb) => {
         const out = resolveMaterialRef(val, paletteNames, catalog, fb);
-        if (val && out === fb && !val.includes(fb)) {
+        if (val && typeof val !== 'string') {
+            warnings.push(`Mapped non-string material ${JSON.stringify(val)} -> "${fb}"`);
+        } else if (typeof val === 'string' && val && out === fb && !val.includes(fb)) {
             warnings.push(`Mapped unknown material "${val}" -> "${fb}"`);
         }
         return out;
@@ -497,6 +500,9 @@ export function validateAndNormalizeSpec(rawSpec, catalog = loadBlockCatalog()) 
                 frame_top: o?.frame_top ? resMat(o.frame_top, 'oak_planks') : null,
                 frame_sides: o?.frame_sides ? resMat(o.frame_sides, 'oak_planks') : null,
                 shutters: o?.shutters ? resMat(o.shutters, 'spruce_trapdoor') : null,
+                shutter_sides: Array.isArray(o?.shutter_sides)
+                    ? [...new Set(o.shutter_sides.map((s) => String(s).toLowerCase()).filter((s) => s === 'left' || s === 'right'))]
+                    : ['left', 'right'],
                 sill: o?.sill ? resMat(o.sill, 'oak_planks') : null,
                 planter: o?.planter ? resMat(o.planter, 'oak_planks') : null,
                 planter_top: o?.planter_top ? resMat(o.planter_top, 'moss_carpet') : null,
@@ -512,10 +518,15 @@ export function validateAndNormalizeSpec(rawSpec, catalog = loadBlockCatalog()) 
             const sideLen = (side === 'south' || side === 'north') ? width : depth;
             const x_from = clampInt(a?.x_from, 0, 0, sideLen - 1);
             const x_to = clampInt(a?.x_to, sideLen - 1, x_from, sideLen - 1);
-            const y = clampInt(a?.y, wall_height - 1, 2, wall_height);
+            const y = clampInt(a?.y, wall_height - 1, 1, wall_height + 1);
             const y_base = clampInt(a?.y_base, 0, 0, Math.max(0, y - 1));
             const posts = Array.isArray(a?.posts)
-                ? [...new Set(a.posts.map((p) => clampInt(p, x_from, x_from, x_to)))]
+                ? [...new Set(a.posts.map((p) => {
+                    const coord = (p && typeof p === 'object')
+                        ? ((side === 'south' || side === 'north') ? p.x : p.z)
+                        : p;
+                    return clampInt(coord, x_from, x_from, x_to);
+                }))]
                 : [];
             return {
                 side,
@@ -536,15 +547,16 @@ export function validateAndNormalizeSpec(rawSpec, catalog = loadBlockCatalog()) 
     // 7. Chimneys
     const chimneys = Array.isArray(src.chimneys)
         ? src.chimneys.slice(0, 4).map((c) => ({
-            x: clampInt(c.x, 0, 0, width - 1),
-            z: clampInt(c.z, Math.floor(depth / 2), 0, depth - 1),
+            x: clampInt(c.x, 0, -1, width),
+            z: clampInt(c.z, Math.floor(depth / 2), -1, depth),
             width: clampInt(c.width, 2, 1, 6),
             depth: clampInt(c.depth, 2, 1, 6),
             y_from: clampInt(c.y_from, wall_height, 0, wall_height + roof_height),
             top_y: clampInt(c.top_y, wall_height + roof_height + 2, wall_height + 1, wall_height + roof_height + 10),
             material: resMat(c.material, 'stone_bricks'),
-            cap: c.cap ? resMat(c.cap, 'orange_terracotta') : null,
-            cap_top: c.cap_top ? resMat(c.cap_top, 'acacia_fence') : null,
+            neck_material: typeof c.neck_material === 'string' && c.neck_material.trim() ? resMat(c.neck_material, 'stone_brick_wall') : null,
+            cap: typeof c.cap === 'string' && c.cap.trim() ? resMat(c.cap, 'orange_terracotta') : null,
+            cap_top: typeof c.cap_top === 'string' && c.cap_top.trim() ? resMat(c.cap_top, 'acacia_fence') : null,
         }))
         : [];
 
@@ -694,6 +706,40 @@ export function validateAndNormalizeSpec(rawSpec, catalog = loadBlockCatalog()) 
         })
         : [];
 
+    const VALID_EXT_DETAIL_KINDS = ['fence_strut', 'eave_beam', 'buttress', 'bracket'];
+    const defaultDetailBlk = {
+        fence_strut: 'spruce_fence',
+        eave_beam: 'oak_log',
+        buttress: 'oak_log',
+        bracket: 'spruce_stairs',
+    };
+    const exterior_details = Array.isArray(src.exterior_details)
+        ? src.exterior_details.slice(0, 48).filter((d) => d && typeof d === 'object').map((d) => {
+            const rawKind = String(d.kind || 'fence_strut').toLowerCase();
+            const kind = VALID_EXT_DETAIL_KINDS.includes(rawKind) ? rawKind : 'fence_strut';
+            const side = VALID_SIDES.includes(String(d.side).toLowerCase()) ? String(d.side).toLowerCase() : 'south';
+            const sideLen = (side === 'south' || side === 'north') ? width : depth;
+            const maxDetailY = wall_height + roof_height;
+            const u = clampInt(d.u ?? d.x_offset, 0, 0, Math.max(0, sideLen - 1));
+            const detW = clampInt(d.width, 1, 1, Math.min(4, sideLen));
+            const y = clampInt(d.y, Math.max(0, wall_height - 1), 0, maxDetailY);
+            const y_from = clampInt(d.y_from, 0, 0, maxDetailY);
+            const y_to = clampInt(d.y_to, y_from, y_from, maxDetailY);
+            return {
+                kind,
+                side,
+                u,
+                width: detW,
+                y,
+                y_from,
+                y_to,
+                block: resMat(d.block, defaultDetailBlk[kind]),
+                cap_block: typeof d.cap_block === 'string' && d.cap_block.trim() ? resMat(d.cap_block, 'spruce_stairs') : null,
+                base_block: typeof d.base_block === 'string' && d.base_block.trim() ? resMat(d.base_block, 'spruce_log') : null,
+            };
+        })
+        : [];
+
     const interior = { partitions, staircases, ladders, furnishings };
 
     return {
@@ -707,6 +753,7 @@ export function validateAndNormalizeSpec(rawSpec, catalog = loadBlockCatalog()) 
             volumes,
             openings,
             awnings,
+            exterior_details,
             roof,
             chimneys,
             overgrowth,

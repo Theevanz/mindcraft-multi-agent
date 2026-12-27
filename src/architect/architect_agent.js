@@ -14,8 +14,8 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { loadBlockCatalog, extractRichZonePalette } from './palette_lookup.js';
-import { prepareReferenceImages, compareFrontSilhouettes } from './image_prep.js';
+import { loadBlockCatalog, extractRichZonePalette, extractMultiViewRichPalette } from './palette_lookup.js';
+import { prepareMultiViewReferences, compareFrontSilhouettes, compareMultiViewSilhouettes } from './image_prep.js';
 import { validateAndNormalizeSpec } from './spec_schema.js';
 import { compileSpecToBlueprint } from './compiler.js';
 import { auditBlueprint, auditFunctionalCoherence } from './auditor.js';
@@ -38,7 +38,7 @@ const EXP_ROOT = path.join(REPO_ROOT, 'experiments/proxy-building-generation');
 const RUNS_DIR = path.join(EXP_ROOT, 'runs');
 const EXP_LOG_PATH = path.join(EXP_ROOT, 'EXPERIMENTS_LOG.md');
 
-export const STRATEGY_ID = 'P9 — Chained 4-Specialist Extraction (Outline+Gate -> Features -> Block Plays -> Interior) + Blueprint/Grader Loop';
+export const STRATEGY_ID = 'P10.1 — Multi-View 360° Two-Layer (Structural Shell + Decorative Helper Playbook) Architect';
 export const MAX_TOTAL_ROUNDS = 6; // Round 1 initial + up to 5 revision loops
 
 export function getNextRunNumber(runsDir = RUNS_DIR) {
@@ -113,23 +113,43 @@ export async function generateBlueprintFromImage({
     };
 
     const imageName = typeof imagePath === 'string' ? path.basename(imagePath) : 'reference.png';
-    emit('init', `Starting P9 Architect run ${runId} for ${imagePath} at origin [${origin.join(', ')}] (maxRounds=${totalRounds}, maxRevisions=${totalRounds - 1})`);
+    emit('init', `Starting P10 Architect run ${runId} for ${imagePath} at origin [${origin.join(', ')}] (maxRounds=${totalRounds}, maxRevisions=${totalRounds - 1})`);
 
     const absProfile = path.isAbsolute(profilePath) ? profilePath : path.resolve(REPO_ROOT, profilePath);
     const vlm = vlmClient || new ArchitectVLMClient(absProfile);
     const catalog = loadBlockCatalog();
 
     // --- Stage 0: Deterministic Image Prep + Zone-Aware Rich Block Catalog ---
-    emit('prep', 'Preprocessing reference image (foreground crop + 0..100% measurement grid + zone-aware palette)...');
-    const prep = await prepareReferenceImages(imagePath, { maxSide: 1024 });
+    emit('prep', 'Preprocessing reference input (multi-view discovery / foreground crop + measurement grids + zone-aware palette)...');
+    const prep = await prepareMultiViewReferences(imagePath, { maxSide: 1024 });
+    const isMultiView = prep.mode === 'multiview';
     fs.writeFileSync(path.join(runDir, 'ref_cropped.jpg'), prep.croppedBuffer);
     fs.writeFileSync(path.join(runDir, 'ref_grid.jpg'), prep.gridBuffer);
     if (prep.rooflineBuffer) {
         fs.writeFileSync(path.join(runDir, 'ref_roofline_zoom.jpg'), prep.rooflineBuffer);
     }
 
-    const richPalette = await extractRichZonePalette(prep.croppedBuffer, catalog, { maxMatches: 96 });
+    const multiViewRefs = isMultiView
+        ? Object.fromEntries(Object.entries(prep.views).map(([k, v]) => [k, v.croppedBuffer]))
+        : null;
+    if (isMultiView) {
+        for (const [viewKey, viewPrep] of Object.entries(prep.views)) {
+            fs.writeFileSync(path.join(runDir, `ref_${viewKey}_cropped.jpg`), viewPrep.croppedBuffer);
+        }
+        if (prep.orthoGridSheetBuffer) {
+            fs.writeFileSync(path.join(runDir, 'ref_ortho_grids.jpg'), prep.orthoGridSheetBuffer);
+        }
+        if (prep.allViewsSheetBuffer) {
+            fs.writeFileSync(path.join(runDir, 'ref_multiview_sheet.jpg'), prep.allViewsSheetBuffer);
+        }
+    }
+
+    const richPalette = isMultiView
+        ? await extractMultiViewRichPalette(Object.values(prep.views).map((v) => v.croppedBuffer), catalog, { maxMatches: 96 })
+        : await extractRichZonePalette(prep.croppedBuffer, catalog, { maxMatches: 96 });
     fs.writeFileSync(path.join(runDir, 'palette_candidates.json'), JSON.stringify({
+        mode: prep.mode,
+        views: prep.viewNames,
         cropBox: prep.cropBox,
         zoneClusters: richPalette.zoneClusters,
         matches: richPalette.matches.map((m) => ({
@@ -142,10 +162,10 @@ export async function generateBlueprintFromImage({
             score: m.score,
         })),
     }, null, 2));
-    emit('prep_done', `Crop=${prep.cropBox.width}x${prep.cropBox.height} (cropped=${prep.cropBox.cropped}, coverage=${prep.cropBox.coveragePct}%), richCatalog=${richPalette.matches.length} blocks (${richPalette.richPromptText.length} chars).`);
+    emit('prep_done', `Mode=${prep.mode} (views=${prep.viewNames.join(',')}), Crop=${prep.cropBox.width}x${prep.cropBox.height} (cropped=${prep.cropBox.cropped}, coverage=${prep.cropBox.coveragePct}%), richCatalog=${richPalette.matches.length} blocks (${richPalette.richPromptText.length} chars).`);
 
     // --- Stage 1: Sequential 4-Specialist Extraction Chain ---
-    emit('extract_start', `Running Stage 1 sequential specialist chain on ${vlm.modelLabel}: [1: Outliner + Gate] -> [2: Features] -> [3: Block Plays] -> [4: Interior]...`);
+    emit('extract_start', `Running Stage 1 sequential specialist chain (${prep.mode}) on ${vlm.modelLabel}: [1: Outliner + Gate] -> [2: Features] -> [3: Block Plays] -> [4: Interior]...`);
     const tExtract = Date.now();
 
     // 1a. Agent 1: Outliner (initial)
@@ -154,6 +174,10 @@ export async function generateBlueprintFromImage({
         gridBuffer: prep.gridBuffer,
         rooflineBuffer: prep.rooflineBuffer,
         imageName,
+        multiView: isMultiView,
+        orthoGridSheetBuffer: prep.orthoGridSheetBuffer,
+        allViewsSheetBuffer: prep.allViewsSheetBuffer,
+        topBuffer: prep.views?.top?.croppedBuffer || null,
     });
     fs.writeFileSync(path.join(runDir, 'prompt_agent1_dimensions.txt'), dimRes.promptText);
     fs.writeFileSync(path.join(runDir, 'raw_agent1_dimensions.txt'), dimRes.rawText);
@@ -167,6 +191,7 @@ export async function generateBlueprintFromImage({
         return renderOutlineGateSuite(gbCompiled.blueprint, prep.croppedBuffer, runDir, prefix, {
             bounds: gbCompiled.bounds,
             rooflineBuffer: prep.rooflineBuffer,
+            multiViewRefs,
         });
     };
 
@@ -176,6 +201,8 @@ export async function generateBlueprintFromImage({
         rooflineBuffer: prep.rooflineBuffer,
         outlineCompareBuffer: outlineV1.compareBuffer,
         imageName,
+        multiView: isMultiView,
+        allViewsSheetBuffer: prep.allViewsSheetBuffer,
     });
     fs.writeFileSync(path.join(runDir, 'prompt_outline_gate.txt'), gateRes.promptText);
     fs.writeFileSync(path.join(runDir, 'raw_outline_gate.txt'), gateRes.rawText);
@@ -194,6 +221,10 @@ export async function generateBlueprintFromImage({
             previousOutline: dimRes.data,
             gateFeedback: gateRes.report,
             outlineCompareBuffer: outlineV1.compareBuffer,
+            multiView: isMultiView,
+            orthoGridSheetBuffer: prep.orthoGridSheetBuffer,
+            allViewsSheetBuffer: prep.allViewsSheetBuffer,
+            topBuffer: prep.views?.top?.croppedBuffer || null,
         });
         fs.writeFileSync(path.join(runDir, 'prompt_agent1_dimensions_v2.txt'), dimRes.promptText);
         fs.writeFileSync(path.join(runDir, 'raw_agent1_dimensions_v2.txt'), dimRes.rawText);
@@ -206,6 +237,8 @@ export async function generateBlueprintFromImage({
         croppedBuffer: prep.croppedBuffer,
         dimensionsData: dimRes.data,
         imageName,
+        multiView: isMultiView,
+        allViewsSheetBuffer: prep.allViewsSheetBuffer,
     });
     fs.writeFileSync(path.join(runDir, 'prompt_agent2_features.txt'), featRes.promptText);
     fs.writeFileSync(path.join(runDir, 'raw_agent2_features.txt'), featRes.rawText);
@@ -218,6 +251,9 @@ export async function generateBlueprintFromImage({
         catalog,
         featuresData: featRes.data,
         imageName,
+        multiView: isMultiView,
+        allViewsSheetBuffer: prep.allViewsSheetBuffer,
+        isoBuffer: prep.views?.iso?.croppedBuffer || null,
     });
     fs.writeFileSync(path.join(runDir, 'prompt_agent3_blocks.txt'), blkRes.promptText);
     fs.writeFileSync(path.join(runDir, 'raw_agent3_blocks.txt'), blkRes.rawText);
@@ -259,6 +295,7 @@ export async function generateBlueprintFromImage({
     let prevAudit = null;
     let prevFunctionalAudit = null;
     let prevCompareBuffer = null;
+    let prevCompare3dBuffer = null;
 
     for (let r = 1; r <= totalRounds; r++) {
         let bpRes;
@@ -271,17 +308,21 @@ export async function generateBlueprintFromImage({
                 blocksData: blkRes.data,
                 interiorData: intRes.data,
                 imageName,
+                multiView: isMultiView,
+                allViewsSheetBuffer: prep.allViewsSheetBuffer,
             });
         } else {
             emit(`vlm_r${r}`, `Agent 5 (Blueprint R${r}, Revision ${r - 1}/${totalRounds - 1}): applying ${prevGradeReport.must_fix.length} grader fix(es)...`);
             bpRes = await runBlueprintRevisionAgent(vlm, {
                 compareBuffer: prevCompareBuffer,
+                compare3dBuffer: prevCompare3dBuffer,
                 previousSpec: prevSpec,
                 gradeReport: prevGradeReport,
                 blocksData: blkRes.data,
                 audit: prevAudit,
                 functionalAudit: prevFunctionalAudit,
                 roundNumber: r,
+                multiView: isMultiView,
             });
         }
 
@@ -303,30 +344,35 @@ export async function generateBlueprintFromImage({
             bounds: compiled.bounds,
             showFrontCoords: true,
             floorLevels: currentSpec.floor?.levels || [0],
+            multiViewRefs,
         });
-        const isThreeQuarter = dimRes.data?.view_type !== 'orthographic_front';
-        const silhouetteMetrics = await compareFrontSilhouettes(
-            prep.croppedBuffer,
-            fs.readFileSync(isThreeQuarter ? renderRes.paths.iso : renderRes.paths.front),
-            { mode: isThreeQuarter ? 'iso' : 'front' }
-        );
+        const isThreeQuarter = !isMultiView && dimRes.data?.view_type !== 'orthographic_front';
+        const silhouetteMetrics = isMultiView
+            ? await compareMultiViewSilhouettes(prep.views, renderRes.paths)
+            : await compareFrontSilhouettes(
+                prep.croppedBuffer,
+                fs.readFileSync(isThreeQuarter ? renderRes.paths.iso : renderRes.paths.front),
+                { mode: isThreeQuarter ? 'iso' : 'front' }
+            );
 
         emit(
             `render_r${r}`,
-            `Round ${r} 6-panel mockup rendered (${audit.footprint}, ${audit.levelsCount} levels, ${audit.totalBlocks} blocks, audit=${audit.valid ? 'PASS' : 'FAIL'}, repairs=${audit.repairs.length}, coherence=${functionalAudit.criticalCount}C/${functionalAudit.warningCount}W, silDiff=${silhouetteMetrics.aspectRatioDiffPct}%/${silhouetteMetrics.maxThirdDiffPct}%, ${bpRes.latencyMs}ms).`
+            `Round ${r} ${isMultiView ? '8-panel+3D' : '6-panel'} mockup rendered (${audit.footprint}, ${audit.levelsCount} levels, ${audit.totalBlocks} blocks, audit=${audit.valid ? 'PASS' : 'FAIL'}, repairs=${audit.repairs.length}, coherence=${functionalAudit.criticalCount}C/${functionalAudit.warningCount}W, silDiff=${silhouetteMetrics.aspectRatioDiffPct}%/${silhouetteMetrics.maxThirdDiffPct}%, ${bpRes.latencyMs}ms).`
         );
 
-        // Agent 6: Photo-First Independent Grader (full-res photo + 6-panel grid)
-        emit(`grade_r${r}`, `Agent 6 (Grader R${r}): scoring 6-panel mockup directly against full-res reference photo...`);
+        // Agent 6: Photo-First Independent Grader (full-res photo / multi-view sheets)
+        emit(`grade_r${r}`, `Agent 6 (Grader R${r}): scoring ${isMultiView ? 'multi-view' : '6-panel'} mockup directly against ground-truth reference(s)...`);
         const gradeRes = await runGraderAgent(vlm, {
             croppedBuffer: prep.croppedBuffer,
             compareBuffer: renderRes.compareBuffer,
+            compare3dBuffer: renderRes.compare3dBuffer,
             spec: currentSpec,
             blocksData: blkRes.data,
             audit,
             functionalAudit,
             silhouetteMetrics,
             roundNumber: r,
+            multiView: isMultiView,
         });
 
         fs.writeFileSync(path.join(runDir, `prompt_grade_r${r}.txt`), gradeRes.promptText);
@@ -368,6 +414,7 @@ export async function generateBlueprintFromImage({
             mustFixCount: gradeRes.report.must_fix.length,
             summary: gradeRes.report.summary,
             comparePath: path.relative(EXP_ROOT, renderRes.paths.compare),
+            compare3dPath: renderRes.paths.compare3d ? path.relative(EXP_ROOT, renderRes.paths.compare3d) : null,
             blueprintLatencyMs: bpRes.latencyMs,
             graderLatencyMs: gradeRes.latencyMs,
         });
@@ -381,6 +428,7 @@ export async function generateBlueprintFromImage({
         prevAudit = audit;
         prevFunctionalAudit = functionalAudit;
         prevCompareBuffer = renderRes.compareBuffer;
+        prevCompare3dBuffer = renderRes.compare3dBuffer || null;
 
         if (gradeRes.report.pass === true) {
             emit('approved', `Grader PASSED design at Round ${r} (overall=${sc.overall}/10, 0 audit/coherence issues). Exiting revision loop early.`);
@@ -405,6 +453,8 @@ export async function generateBlueprintFromImage({
         runId,
         created_at: new Date().toISOString(),
         imagePath: typeof imagePath === 'string' ? imagePath : '<buffer>',
+        inputMode: prep.mode,
+        viewsUsed: prep.viewNames,
         profilePath,
         model: vlm.modelLabel,
         origin,
@@ -456,25 +506,25 @@ export async function generateBlueprintFromImage({
     const matSummary = Object.keys(final.compiled.blueprint.materials).slice(0, 6).join(', ');
     const runDate = meta.created_at.slice(0, 10);
     const scoreRows = roundHistory.map((rh) =>
-        `| R${rh.round}${rh.round === final.round ? ' *' : ''} | ${rh.footprint}x${rh.levelsCount} (${rh.totalBlocks}) | ${rh.auditValid ? 'PASS' : 'FAIL'} (${rh.repairsCount}r / ${rh.coherenceCritical}C ${rh.coherenceWarning}W) | ${rh.scores.dimensions_proportions} | ${rh.scores.silhouette_and_roof} | ${rh.scores.materials_and_palette} | ${rh.scores.front_features_and_openings} | ${rh.scores.back_and_sides} | ${rh.scores.interior_design} | **${rh.scores.overall}** | ${rh.pass ? 'PASS' : `${rh.mustFixCount} fix`} | [compare](./${runId}/compare_r${rh.round}.png) |`
+        `| R${rh.round}${rh.round === final.round ? ' *' : ''} | ${rh.footprint}x${rh.levelsCount} (${rh.totalBlocks}) | ${rh.auditValid ? 'PASS' : 'FAIL'} (${rh.repairsCount}r / ${rh.coherenceCritical}C ${rh.coherenceWarning}W) | ${rh.scores.dimensions_proportions} | ${rh.scores.silhouette_and_roof} | ${rh.scores.materials_and_palette} | ${rh.scores.front_features_and_openings} | ${rh.scores.back_and_sides} | ${rh.scores.interior_design} | **${rh.scores.overall}** | ${rh.pass ? 'PASS' : `${rh.mustFixCount} fix`} | [compare](./${runId}/compare_r${rh.round}.png)${rh.compare3dPath ? ` / [3d](./${runId}/compare_r${rh.round}_3d.png)` : ''} |`
     );
 
     const runMdBody = [
         `# Run ${runId} — ${runDate}`,
         `Strategy: ${STRATEGY_ID}`,
-        `Image: \`${meta.imagePath}\` | Site: \`[${origin.join(', ')}]\` | Model: \`${vlm.modelLabel}\``,
+        `Image: \`${meta.imagePath}\` (${prep.mode}: ${prep.viewNames.join(', ')}) | Site: \`[${origin.join(', ')}]\` | Model: \`${vlm.modelLabel}\``,
         `Run command: \`node src/architect/cli.js --image ${meta.imagePath} --profile ${profilePath} --rounds ${totalRounds} --origin=${origin.join(',')} --run ${runId}\``,
         `Receipts: \`runs/${runId}/\` | Console: \`runs/${runId}.console.log\``,
         '',
         '## Score',
         '```text',
-        `Architect (P9, ${roundHistory.length}/${totalRounds} round(s), selected=R${final.round}, earlyExit=${meta.earlyExited}): ${final.compiled.taskId} | ${final.audit.footprint}, ${final.audit.levelsCount} levels, ${final.audit.totalBlocks} blocks | audit=${final.audit.valid ? 'PASS' : 'FAIL'} | grade=${final.gradeReport.scores.overall}/10 (${final.gradeReport.pass ? 'PASS' : 'NEEDS WORK'})`,
+        `Architect (P10 ${prep.mode}, ${roundHistory.length}/${totalRounds} round(s), selected=R${final.round}, earlyExit=${meta.earlyExited}): ${final.compiled.taskId} | ${final.audit.footprint}, ${final.audit.levelsCount} levels, ${final.audit.totalBlocks} blocks | audit=${final.audit.valid ? 'PASS' : 'FAIL'} | grade=${final.gradeReport.scores.overall}/10 (${final.gradeReport.pass ? 'PASS' : 'NEEDS WORK'})`,
         `Materials: ${Object.entries(final.compiled.blueprint.materials).map(([k, v]) => `${k}: ${v}`).join(', ')}`,
         'Live build: pending (run run_logged.mjs or !generateBlueprint in-game, then score with analyze_runs.py)',
         '```',
         '',
         '## Stage 1 — Chained Specialist Extraction Receipts',
-        `- Preprocessor crop: \`${prep.cropBox.width}x${prep.cropBox.height}\` (coverage ${prep.cropBox.coveragePct}%) -> [ref_cropped.jpg](./${runId}/ref_cropped.jpg) | [ref_grid.jpg](./${runId}/ref_grid.jpg)`,
+        `- Preprocessor (${prep.mode}): views=\`${prep.viewNames.join(', ')}\`, primary crop=\`${prep.cropBox.width}x${prep.cropBox.height}\` (coverage ${prep.cropBox.coveragePct}%) -> [ref_cropped.jpg](./${runId}/ref_cropped.jpg) | [ref_grid.jpg](./${runId}/ref_grid.jpg)${isMultiView ? ` | [ref_ortho_grids.jpg](./${runId}/ref_ortho_grids.jpg) | [ref_multiview_sheet.jpg](./${runId}/ref_multiview_sheet.jpg)` : ''}`,
         `- **Agent 1 (Outliner + Gate):** shape=\`${dimRes.data.footprint_shape}\`, \`${mf.width}x${mf.depth}x${mf.wall_height}\` (+roof \`${mf.roof_height}\`, \`${dimRes.data.volumes.length}\` volumes, gatePass=\`${gateRes.report.pass}\`, revised=\`${outlineRevised}\`) -> [extract_dimensions.json](./${runId}/extract_dimensions.json) | [outline_v1.png](./${runId}/outline_v1.png)`,
         `- **Agent 2 (Visual Features):** \`${featRes.data.building_archetype}\` (roof=\`${featRes.data.roof_and_crown.style}\`, openings=\`${featRes.data.facade_openings.length}\`, wallMoss=\`${featRes.data.wall_surface.has_wall_moss}\`, roofMoss=\`${featRes.data.roof_and_crown.has_roof_moss}\`) -> [extract_features.json](./${runId}/extract_features.json)`,
         `- **Agent 3 (Blocks & Plays):** wood=\`${blkRes.data.material_observations.wood_species}\`, mossy=\`${blkRes.data.material_observations.masonry_is_mossy}\`, blockPlays=\`${blkRes.data.block_plays.length}\`, validated=\`${blkRes.data.allowed_block_ids.length}\` blocks -> [extract_blocks.json](./${runId}/extract_blocks.json)`,
@@ -486,7 +536,7 @@ export async function generateBlueprintFromImage({
         ...scoreRows,
         '',
         '## Preview & Notes',
-        `- Selected compare render: [${path.basename(final.renderRes.paths.compare)}](./${runId}/${path.basename(final.renderRes.paths.compare)})`,
+        `- Selected compare render: [${path.basename(final.renderRes.paths.compare)}](./${runId}/${path.basename(final.renderRes.paths.compare)})${final.renderRes.paths.compare3d ? ` | [${path.basename(final.renderRes.paths.compare3d)}](./${runId}/${path.basename(final.renderRes.paths.compare3d)})` : ''}`,
         `- Functional coherence: ${final.functionalAudit.criticalCount} critical, ${final.functionalAudit.warningCount} warning`,
         `- Theme: ${final.spec.meta?.theme_summary || ''}`,
         `- Final Grader Summary (R${final.round}): ${final.gradeReport.summary}`,
@@ -506,11 +556,11 @@ export async function generateBlueprintFromImage({
 
     if (writeExperimentLog) {
         appendExperimentsLog(
-            `| [${runId}](runs/${runId}.md) | ${meta.created_at.slice(0, 16)} | \`${meta.imagePath}\` | \`${vlm.modelLabel}\` | ${final.audit.footprint}x${final.audit.levelsCount} | ${final.audit.totalBlocks} | ${roundHistory.length} (R${final.round}) | ${final.audit.valid ? 'PASS' : 'FAIL'} | [compare](${relCompare}) | P9 grade=${final.gradeReport.scores.overall}/10 ${final.spec.meta?.name || ''} (${matSummary}) |`
+            `| [${runId}](runs/${runId}.md) | ${meta.created_at.slice(0, 16)} | \`${meta.imagePath}\` | \`${vlm.modelLabel}\` | ${final.audit.footprint}x${final.audit.levelsCount} | ${final.audit.totalBlocks} | ${roundHistory.length} (R${final.round}) | ${final.audit.valid ? 'PASS' : 'FAIL'} | [compare](${relCompare}) | P10(${prep.mode}) grade=${final.gradeReport.scores.overall}/10 ${final.spec.meta?.name || ''} (${matSummary}) |`
         );
     }
 
-    const summary = `Run ${runId} (P9): generated "${final.compiled.taskId}" (${final.audit.footprint}, ${final.audit.levelsCount} levels, ${final.audit.totalBlocks} blocks, selected R${final.round}/${roundHistory.length}, grade=${final.gradeReport.scores.overall}/10, audit=${final.audit.valid ? 'PASS' : 'FAIL'}). Saved to ${path.relative(REPO_ROOT, taskPath)}.`;
+    const summary = `Run ${runId} (P10 ${prep.mode}): generated "${final.compiled.taskId}" (${final.audit.footprint}, ${final.audit.levelsCount} levels, ${final.audit.totalBlocks} blocks, selected R${final.round}/${roundHistory.length}, grade=${final.gradeReport.scores.overall}/10, audit=${final.audit.valid ? 'PASS' : 'FAIL'}). Saved to ${path.relative(REPO_ROOT, taskPath)}.`;
     emit('done', summary, {
         runNumber: runNum,
         runDir: path.relative(REPO_ROOT, runDir),

@@ -6,14 +6,39 @@
  * Zero Minecraft block IDs, zero hex codes, zero interior design bloat.
  */
 import { parseJsonResponse } from '../vlm_client.js';
+import { loadDetailPlaybookText } from '../palette_lookup.js';
 
-export function buildFeaturesSystemPrompt() {
+export function buildFeaturesSystemPrompt({ multiView = false } = {}) {
+    const intro = multiView
+        ? [
+            'You are Specialist Agent 2: 360° Architectural Visual Features & Details Mapper.',
+            'Your ONLY job is to inspect ALL attached building angles (`FRONT`, `BACK`, `LEFT`, `RIGHT`, `3D ISO`, `TOP-DOWN`) and map EVERY visible exterior feature across all 4 faces + roof onto Agent 1\'s locked 3D outline — ZERO guessing of sides/back because they are directly visible!',
+            'Do NOT invent interior rooms/furniture (Agent 4 designs interiors) and do NOT output Minecraft block IDs (Agent 3 picks blocks).',
+        ]
+        : [
+            'You are Specialist Agent 2: Architectural Visual Features & Details Mapper.',
+            'Your ONLY job is to carefully inspect the building photo and map EVERY visible architectural exterior feature onto Agent 1\'s locked 3D outline, PLUS propose a coherent exterior continuation for the unseen back/sides.',
+            'Do NOT invent interior rooms/furniture (Agent 4 designs interiors) and do NOT output Minecraft block IDs (Agent 3 picks blocks).',
+        ];
+
+    const backSection = multiView
+        ? [
+            '6. 360° OBSERVED FACE DETAILS (`observed_face_details` — GROUND TRUTH FROM MULTI-VIEW):',
+            '   - Record every exact detail observed on `south` (front), `north` (back — e.g. rear stair/log buttress, no back door, gable stone motif), `west` (left — windows, shutters, eave beam log ends, rear/front trim), `east` (right — chimney rising through slope, windows, shutters, eave beam log ends), and `roof_top` (gable peak finials, ridge line, contrasting slope vs bargeboard).',
+            '   - For every opening in `facade_openings[]`, set exact `side` (`"south" | "north" | "west" | "east"`) and `shutter_sides` (e.g. `["right"]` if only a right shutter is visible, `["left", "right"]` if both!).',
+        ]
+        : [
+            '6. BACK & SIDES EXTERIOR CONTINUATION:',
+            '   - Coherent 360-degree continuation matching front roof/parapet/window style with NO stray back doors.',
+        ];
+
     return [
-        'You are Specialist Agent 2: Architectural Visual Features & Details Mapper.',
-        'Your ONLY job is to carefully inspect the building photo and map EVERY visible architectural exterior feature onto Agent 1\'s locked 3D outline, PLUS propose a coherent exterior continuation for the unseen back/sides.',
-        'Do NOT invent interior rooms/furniture (Agent 4 designs interiors) and do NOT output Minecraft block IDs (Agent 3 picks blocks).',
+        ...intro,
+        '',
+        loadDetailPlaybookText(),
         '',
         'SYSTEMATIC ZONE-BY-ZONE EXTRACTION CHECKLIST (ZERO OMISSIONS):',
+        'IMPORTANT TWO-LAYER SEPARATION: Separate Layer 1 (Structural Shell: main walls, corners, pitched roof, real doors/windows) from Layer 2 (`decorative_helpers[]`: exterior shutters, thin trapdoor/slab door hoods, exterior fence struts, protruding horizontal log eave beam ends, stepped rear/side buttresses, under-eave brackets, tapered chimney necks, stair roof slopes). NEVER confuse protruding eave beam ends or glass frames with `light_gray_concrete` wall vents!',
         '1. OUTLINE & VOLUME MAPPING (WITH ANTI-MERGE VETO):',
         '   - Map every visible wing, tower, protruding forebuilding, balcony, or porch to Agent 1\'s exact volume ID (or `"main"`).',
         '   - CRITICAL ANTI-MERGE RULE: If Agent 1 merged two visibly separate side-by-side features (e.g. a protruding left balcony with small windows and an adjacent arched main door on the main wall) into one forebuilding box, DO NOT cram both onto that box! Pin the main arched door to `target_volume_id: "main"` beside the balcony, keep the balcony separate, and record the exact split in `outline_notes[]`.',
@@ -47,8 +72,7 @@ export function buildFeaturesSystemPrompt() {
         '   - Ground path, barrels, chests, planters.',
         '   - Set `has_wall_moss=true` ONLY if green moss visibly grows on the walls.',
         '',
-        '6. BACK & SIDES EXTERIOR CONTINUATION:',
-        '   - Coherent 360-degree continuation matching front roof/parapet/window style with NO stray back doors.',
+        ...backSection,
         '',
         'Return ONLY valid JSON matching this schema:',
         '{',
@@ -63,6 +87,7 @@ export function buildFeaturesSystemPrompt() {
         '    "ridge_axis": "x | z",',
         '    "pitch": "normal | steep",',
         '    "has_contrasting_barge_trim": false,',
+        '    "finial_height": 0,',
         '    "parapet_profile": "e.g. stone battlements topped with stair-shaped notched merlons/railings, or none for pitched roof",',
         '    "corbel_machicolation": false,',
         '    "recessed_deck_inside_parapet": false,',
@@ -86,6 +111,7 @@ export function buildFeaturesSystemPrompt() {
         '  "facade_openings": [',
         '    {',
         '      "kind": "door | window",',
+        '      "side": "south | north | west | east",',
         '      "target_volume_id": "main | volume_id",',
         '      "location": "main_front_center | front_forebuilding | right_tower_terrace | etc.",',
         '      "count": 1,',
@@ -94,6 +120,7 @@ export function buildFeaturesSystemPrompt() {
         '      "arch_shape": "none | pointed | rounded",',
         '      "arch_has_stair_curve": false,',
         '      "has_shutters": false,',
+        '      "shutter_sides": ["left", "right"],',
         '      "recessed": true,',
         '      "recess_description": "warm wood recessed alcove with centered double door",',
         '      "glazing_or_door_look": "solid medium-brown wooden double door with iron bands | iron bar slits | dark window panes",',
@@ -107,7 +134,17 @@ export function buildFeaturesSystemPrompt() {
         '  "exterior_props_and_foliage": [',
         '    { "kind": "bush | hedge | torch | hanging_lantern | barrel | chest | path", "location": "where around front/sides/parapet", "size_note": "low 1-block bushes", "count_or_span": "description" }',
         '  ],',
-        '  "back_and_sides_plan": "Specific plan for north/west/east walls, windows, roof continuation, and side foliage without stray back doors"',
+        '  "decorative_helpers": [',
+        '    { "kind": "shutter | door_canopy | fence_strut | eave_beam | buttress | bracket | chimney_neck | stair_slope", "side": "south | north | west | east | roof", "location": "exact position along wall/eave", "description": "e.g. vertical spruce trapdoor shutter on right side of front upper window, or protruding oak log beam ends under side eaves" }',
+        '  ],',
+        '  "observed_face_details": {',
+        '    "south": ["front facade specifics"],',
+        '    "north": ["back wall specifics e.g. central buttress, gable motif"],',
+        '    "west": ["left wall specifics e.g. window, shutters, eave beam ends"],',
+        '    "east": ["right wall specifics e.g. chimney slope, window, eave beam ends"],',
+        '    "roof_top": ["ridge, finials, bargeboard vs slope contrast"]',
+        '  },',
+        '  "back_and_sides_plan": "Specific summary of north/west/east walls, windows, roof continuation, and side features"',
         '}',
     ].join('\n');
 }
@@ -124,6 +161,7 @@ export function normalizeFeaturesExtraction(raw) {
             ridge_axis: src.roof_and_crown?.ridge_axis === 'z' ? 'z' : 'x',
             pitch: String(src.roof_and_crown?.pitch || '').toLowerCase() === 'steep' ? 'steep' : 'normal',
             has_contrasting_barge_trim: Boolean(src.roof_and_crown?.has_contrasting_barge_trim),
+            finial_height: Math.max(0, Math.min(3, Math.floor(Number(src.roof_and_crown?.finial_height) || 0))),
             parapet_profile: String(src.roof_and_crown?.parapet_profile || '').slice(0, 220),
             corbel_machicolation: Boolean(src.roof_and_crown?.corbel_machicolation),
             recessed_deck_inside_parapet: Boolean(src.roof_and_crown?.recessed_deck_inside_parapet),
@@ -145,13 +183,29 @@ export function normalizeFeaturesExtraction(raw) {
         facade_openings: Array.isArray(src.facade_openings) ? src.facade_openings.slice(0, 24) : [],
         awnings_and_porches: Array.isArray(src.awnings_and_porches) ? src.awnings_and_porches.slice(0, 4) : [],
         exterior_props_and_foliage: Array.isArray(src.exterior_props_and_foliage) ? src.exterior_props_and_foliage.slice(0, 24) : [],
+        decorative_helpers: Array.isArray(src.decorative_helpers) ? src.decorative_helpers.slice(0, 32) : [],
+        observed_face_details: (src.observed_face_details && typeof src.observed_face_details === 'object')
+            ? {
+                south: Array.isArray(src.observed_face_details.south) ? src.observed_face_details.south.map((s) => String(s).slice(0, 220)).slice(0, 10) : [],
+                north: Array.isArray(src.observed_face_details.north) ? src.observed_face_details.north.map((s) => String(s).slice(0, 220)).slice(0, 10) : [],
+                west: Array.isArray(src.observed_face_details.west) ? src.observed_face_details.west.map((s) => String(s).slice(0, 220)).slice(0, 10) : [],
+                east: Array.isArray(src.observed_face_details.east) ? src.observed_face_details.east.map((s) => String(s).slice(0, 220)).slice(0, 10) : [],
+                roof_top: Array.isArray(src.observed_face_details.roof_top) ? src.observed_face_details.roof_top.map((s) => String(s).slice(0, 220)).slice(0, 10) : [],
+            }
+            : null,
         back_and_sides_plan: String(src.back_and_sides_plan || '').slice(0, 500),
         interior_details_plan: Array.isArray(src.interior_details_plan) ? src.interior_details_plan.slice(0, 10) : [],
     };
 }
 
-export async function runFeaturesAgent(vlm, { croppedBuffer, dimensionsData = null, imageName = 'reference.png' }) {
-    const systemPrompt = buildFeaturesSystemPrompt();
+export async function runFeaturesAgent(vlm, {
+    croppedBuffer,
+    dimensionsData = null,
+    imageName = 'reference.png',
+    multiView = false,
+    allViewsSheetBuffer = null,
+}) {
+    const systemPrompt = buildFeaturesSystemPrompt({ multiView });
     const outlineContext = dimensionsData
         ? [
             '=== LOCKED OUTLINE FROM AGENT 1 (pin every feature onto these exact volumes & spans) ===',
@@ -164,16 +218,26 @@ export async function runFeaturesAgent(vlm, { croppedBuffer, dimensionsData = nu
                     open_shared_walls: v.open_shared_walls, placement_note: v.placement_note,
                 })),
                 front_feature_spans: dimensionsData.front_feature_spans,
+                side_feature_spans: dimensionsData.side_feature_spans || [],
+                chimney_spans: dimensionsData.chimney_spans || [],
             }, null, 2),
         ].join('\n')
         : '';
 
     const userText = [
-        `Inspect ${imageName} carefully and map EVERY visible exterior feature onto the outline, plus a coherent plan for the unseen back/sides.`,
+        multiView
+            ? `Inspect ALL 6 angles of ${imageName} carefully and map EVERY visible exterior feature across FRONT, BACK, LEFT, RIGHT, ISO, and TOP onto the outline.`
+            : `Inspect ${imageName} carefully and map EVERY visible exterior feature onto the outline, plus a coherent plan for the unseen back/sides.`,
         outlineContext,
-        'Count every single window slit individually left-to-right, note railing/battlement stair shapes vs flat blocks, note wide staircase widths, and verify moss presence.',
+        multiView
+            ? 'Record side-specific openings (including asymmetric shutter_sides!), gable finials, eave beam ends, rear buttresses, awning posts/canopy, and chimney location in observed_face_details.'
+            : 'Count every single window slit individually left-to-right, note railing/battlement stair shapes vs flat blocks, note wide staircase widths, and verify moss presence.',
         'Return ONLY valid JSON.',
     ].filter(Boolean).join('\n\n');
+
+    const imageBuffers = multiView
+        ? [allViewsSheetBuffer, croppedBuffer].filter(Boolean)
+        : [croppedBuffer];
 
     let rawText = '';
     let parsed = null;
@@ -184,7 +248,7 @@ export async function runFeaturesAgent(vlm, { croppedBuffer, dimensionsData = nu
         const res = await vlm.sendVisionPrompt({
             systemPrompt,
             userText: attempt === 1 ? userText : `${userText}\nCRITICAL: Output a single valid JSON object ONLY.`,
-            imageBuffers: [croppedBuffer],
+            imageBuffers,
             maxTokens: 4096,
             temperature: 0.2,
         });
